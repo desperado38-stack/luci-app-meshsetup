@@ -1,0 +1,13 @@
+{
+	"admin/network/meshsetup": {
+		"title": "Wireless Mesh",
+		"order": 25,
+		"action": {
+			"type": "view",
+			"path": "meshsetup/index"
+		},
+		"depends": {
+			"acl": [ "luci-app-meshsetup" ]
+		}
+	}
+}

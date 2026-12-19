@@ -1,0 +1,22 @@
+#!/bin/sh
+case "$1" in
+	list)
+		cat <<'EOF'
+{
+	"status": {},
+	"enable_master": { "regenerate": false, "mesh_id": "" },
+	"join_node": { "code": "", "ip_mode": "dhcp", "static_ip": "", "static_mask": "", "static_gw": "", "root_hash": "" },
+	"leave": {},
+	"start_pair": { "sync_pw": true },
+	"stop_pair": {},
+	"approve_pair": { "mac": "" },
+	"reject_pair": { "mac": "" },
+	"scan_masters": {},
+	"auto_join": { "mode": "pin", "ssid": "", "freq": 0, "pin": "", "ip_mode": "dhcp", "static_ip": "", "static_mask": "", "static_gw": "" }
+}
+EOF
+		;;
+	call)
+		exec /usr/bin/ucode /usr/share/meshsetup/api.uc "$2"
+		;;
+esac

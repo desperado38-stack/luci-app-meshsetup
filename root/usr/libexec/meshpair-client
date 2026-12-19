@@ -1,0 +1,332 @@
+#!/bin/sh
+# Satellite-side wireless onboarding worker (supports Mode 1: WPS button / Web approve, Mode 2: 6-digit PIN)
+# Uses ephemeral mpsta0 STA vif; never edits /etc/config/wireless until pairing succeeds!
+
+MODE="$1"
+TARGET_SSID="$2"
+TARGET_FREQ="$3"
+PIN_CODE="$4"
+IP_MODE="${5:-dhcp}"
+STATIC_IP="$6"
+STATIC_MASK="${7:-255.255.255.0}"
+STATIC_GW="$8"
+
+LOCK_PID="/tmp/meshpair-client.pid"
+STAT_FILE="/tmp/meshpair-client-status.json"
+WPA_CONF="/tmp/meshpair-wpa.conf"
+WPA_PID="/tmp/meshpair-wpa.pid"
+
+# Prevent concurrent runs
+if [ -f "$LOCK_PID" ]; then
+	OLD_PID="$(cat "$LOCK_PID" 2>/dev/null)"
+	if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+		exit 0
+	fi
+fi
+echo "$$" > "$LOCK_PID"
+
+JOINED=0
+AP2G=""
+PHY2G="phy0"
+AP2G_WAS_UP=0
+
+write_status() {
+	local st="$1"
+	local msg="$2"
+	ucode -e "import * as fs from 'fs'; fs.writefile('${STAT_FILE}', sprintf('%J\n', { state: ARGV[0], message: ARGV[1], updated: time() }));" -- "$st" "$msg" 2>/dev/null || true
+}
+
+find_status_led() {
+	for l in blue:power blue:status green:status; do
+		[ -d "/sys/class/leds/$l" ] && { echo "$l"; return 0; }
+	done
+	echo ""
+}
+
+led_blink() {
+	local led="$(find_status_led)"
+	[ -n "$led" ] || return 0
+	[ -f "/tmp/meshpair-cled-orig" ] || cat "/sys/class/leds/$led/trigger" 2>/dev/null | sed -n 's/.*\[\([^]]*\)\].*/\1/p' > /tmp/meshpair-cled-orig
+	echo timer > "/sys/class/leds/$led/trigger" 2>/dev/null || true
+	echo 180 > "/sys/class/leds/$led/delay_on" 2>/dev/null || true
+	echo 180 > "/sys/class/leds/$led/delay_off" 2>/dev/null || true
+}
+
+led_restore() {
+	local led="$(find_status_led)"
+	[ -n "$led" ] || return 0
+	if [ -f "/tmp/meshpair-cled-orig" ]; then
+		local orig="$(cat /tmp/meshpair-cled-orig 2>/dev/null)"
+		echo "${orig:-default-on}" > "/sys/class/leds/$led/trigger" 2>/dev/null || true
+		[ "${orig:-default-on}" = "none" ] && echo 1 > "/sys/class/leds/$led/brightness" 2>/dev/null || true
+		rm -f /tmp/meshpair-cled-orig
+	else
+		echo default-on > "/sys/class/leds/$led/trigger" 2>/dev/null || true
+	fi
+}
+
+cleanup() {
+	if [ -f "$WPA_PID" ]; then
+		kill "$(cat "$WPA_PID" 2>/dev/null)" 2>/dev/null || true
+		rm -f "$WPA_PID"
+	fi
+	rm -f "$WPA_CONF"
+	iw dev mpsta0 del 2>/dev/null || true
+	if [ "$JOINED" != "1" ] && [ "$AP2G_WAS_UP" = "1" ] && [ -n "$AP2G" ]; then
+		ip link set "$AP2G" up 2>/dev/null || true
+		/sbin/wifi up radio0 >/dev/null 2>&1 || true
+	fi
+	led_restore
+	rm -f "$LOCK_PID"
+}
+trap cleanup EXIT INT TERM
+
+detect_2g_iface() {
+	local out
+	out="$(ucode -e '
+import * as fs from "fs";
+let p = fs.popen("iw dev 2>/dev/null", "r");
+let txt = p ? p.read("all") : "";
+if (p) p.close();
+let cur_phy = "phy0", cur_if = "", found_if = "", found_phy = "phy0";
+for (let line in split(txt, "\n")) {
+	let mp = match(line, /^phy#(\d+)/);
+	if (mp) { cur_phy = "phy" + mp[1]; continue; }
+	let mi = match(line, /^\s*Interface\s+(\S+)/);
+	if (mi) { cur_if = mi[1]; continue; }
+	let mc = match(line, /^\s*channel\s+\d+\s+\((\d+)\s*MHz\)/);
+	if (mc && +mc[1] >= 2400 && +mc[1] <= 2500) {
+		found_if = cur_if; found_phy = cur_phy; break;
+	}
+}
+if (!length(found_if)) found_if = "phy0-ap0";
+print(found_phy + " " + found_if + "\n");
+' 2>/dev/null)"
+	PHY2G="$(echo "$out" | awk '{print $1}')"
+	AP2G="$(echo "$out" | awk '{print $2}')"
+	[ -n "$PHY2G" ] || PHY2G="phy0"
+	[ -n "$AP2G" ] || AP2G="phy0-ap0"
+}
+
+scan_for_master() {
+	ucode -e '
+import * as fs from "fs";
+let ifn = ARGV[0];
+let p = fs.popen("iw dev " + ifn + " scan ap-force 2>/dev/null", "r");
+let txt = p ? p.read("all") : "";
+if (p) p.close();
+let best = null, cur = null;
+for (let line in split(txt, "\n")) {
+	if (match(line, /^BSS\s/)) {
+		if (cur && cur.ssid && index(cur.ssid, "_MSHPAIR_") == 0) {
+			if (!best || cur.sig > best.sig) best = cur;
+		}
+		cur = { ssid: "", freq: 0, sig: -120 };
+		continue;
+	}
+	if (!cur) continue;
+	let m;
+	if ((m = match(line, /^\s*freq:\s*(\d+)/))) cur.freq = +m[1];
+	else if ((m = match(line, /^\s*signal:\s*(-?\d+)/))) cur.sig = +m[1];
+	else if ((m = match(line, /^\s*SSID:\s*(.+)$/))) cur.ssid = trim(m[1]);
+}
+if (cur && cur.ssid && index(cur.ssid, "_MSHPAIR_") == 0) {
+	if (!best || cur.sig > best.sig) best = cur;
+}
+if (best) print(best.ssid + " " + best.freq + "\n");
+' -- "$AP2G" 2>/dev/null
+}
+
+get_model_name() {
+	local m="$(cat /tmp/sysinfo/model 2>/dev/null | head -n 1)"
+	[ -n "$m" ] && echo "$m" || echo "OpenWrt 副機"
+}
+
+get_lan_mac() {
+	local m="$(cat /sys/class/net/br-lan/address 2>/dev/null || cat /sys/class/net/eth0/address 2>/dev/null)"
+	echo "$m" | tr 'A-Z' 'a-z'
+}
+
+led_blink
+detect_2g_iface
+logger -t meshpair "client starting (mode=${MODE}, phy=${PHY2G}, ap=${AP2G})"
+write_status "scanning" "正在搜尋附近已開啟配對的 Mesh 主機…"
+
+# In button mode (or if SSID not supplied), scan up to 3 times across ~12s
+if [ -z "$TARGET_SSID" ]; then
+	TRIES=0
+	while [ "$TRIES" -lt 3 ]; do
+		FOUND="$(scan_for_master)"
+		if [ -n "$FOUND" ]; then
+			TARGET_SSID="$(echo "$FOUND" | awk '{print $1}')"
+			TARGET_FREQ="$(echo "$FOUND" | awk '{print $2}')"
+			break
+		fi
+		TRIES=$((TRIES + 1))
+		[ "$TRIES" -lt 3 ] && sleep 3
+	done
+fi
+
+if [ -z "$TARGET_SSID" ]; then
+	logger -t meshpair "no pairing master found"
+	write_status "error" "找不到已開啟配對的 Mesh 主機，請先在主機點「開啟自動配對（120 秒）」再試一次。"
+	exit 1
+fi
+
+TAG="${TARGET_SSID#_MSHPAIR_}"
+PSK="$(printf 'AGY-MESH-PAIR-V1:%s' "$TAG" | sha256sum | cut -c1-20)"
+
+write_status "connecting" "已找到主機（代碼 ${TAG}），正在建立加密配對連線…"
+logger -t meshpair "connecting to ${TARGET_SSID} (freq=${TARGET_FREQ:-any})"
+
+# Temporarily pause 2.4G AP because mt7981 phy0 supports #channels <= 1
+if ip link show "$AP2G" 2>/dev/null | grep -q 'UP'; then
+	AP2G_WAS_UP=1
+	ip link set "$AP2G" down 2>/dev/null || true
+fi
+
+iw dev mpsta0 del 2>/dev/null || true
+iw phy "$PHY2G" interface add mpsta0 type managed 2>/dev/null || {
+	write_status "error" "無法建立臨時配對無線介面，請重試。"
+	exit 1
+}
+ip link set mpsta0 up 2>/dev/null || true
+
+CC="$(uci -q get wireless.radio0.country 2>/dev/null)"
+[ -n "$CC" ] && [ "$CC" != "00" ] || CC="US"
+cat > "$WPA_CONF" <<EOF
+country=${CC}
+network={
+	ssid="${TARGET_SSID}"
+	psk="${PSK}"
+	key_mgmt=WPA-PSK
+	proto=RSN
+	pairwise=CCMP
+$([ -n "$TARGET_FREQ" ] && [ "$TARGET_FREQ" != "0" ] && echo "	scan_freq=${TARGET_FREQ}")
+}
+EOF
+
+/usr/sbin/wpa_supplicant -B -P "$WPA_PID" -i mpsta0 -D nl80211 -c "$WPA_CONF" >/dev/null 2>&1
+
+# Wait for 802.11 association (up to 15s)
+ASSOC=0
+W=0
+while [ "$W" -lt 15 ]; do
+	if iw dev mpsta0 link 2>/dev/null | grep -q "Connected to"; then
+		ASSOC=1
+		break
+	fi
+	sleep 1
+	W=$((W + 1))
+done
+
+if [ "$ASSOC" != "1" ]; then
+	logger -t meshpair "association timeout to ${TARGET_SSID}"
+	write_status "error" "無法連上主機配對通道（可能訊號過遠或主機已關閉配對視窗）。"
+	exit 1
+fi
+
+# Get ephemeral IP on 169.254.77.x
+udhcpc -i mpsta0 -n -q -t 8 -T 2 -s /usr/libexec/meshpair-udhcpc >/dev/null 2>&1 || true
+if ! ip -4 addr show dev mpsta0 2>/dev/null | grep -q '169\.254\.77\.'; then
+	logger -t meshpair "dhcp failed on mpsta0"
+	write_status "error" "已連上主機但取得臨時配對 IP 失敗，請重試。"
+	exit 1
+fi
+
+MY_MAC="$(get_lan_mac)"
+MY_MODEL="$(get_model_name)"
+PAIR_URL="http://169.254.77.1:18443/cgi-bin/meshpair"
+RESULT_JSON=""
+
+if [ "$MODE" = "pin" ]; then
+	write_status "verifying" "正在向主機驗證 6 位數短碼…"
+	POST_BODY="$(ucode -e 'print(sprintf("%J", { action: "claim_pin", pin: ARGV[0], mac: ARGV[1], model: ARGV[2] }));' -- "$PIN_CODE" "$MY_MAC" "$MY_MODEL")"
+	RESULT_JSON="$(uclient-fetch -q -T 8 -O - --post-data="$POST_BODY" "$PAIR_URL" 2>/dev/null || true)"
+else
+	# button or approve mode: register pending request and wait for Master Web UI click
+	TOKEN="$(tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 20)"
+	[ -n "$TOKEN" ] || TOKEN="tk$(date +%s)$$"
+	POST_BODY="$(ucode -e 'print(sprintf("%J", { action: "request_approve", mac: ARGV[0], model: ARGV[1], token: ARGV[2] }));' -- "$MY_MAC" "$MY_MODEL" "$TOKEN")"
+	REQ_RES="$(uclient-fetch -q -T 8 -O - --post-data="$POST_BODY" "$PAIR_URL" 2>/dev/null || true)"
+	REQ_OK="$(echo "$REQ_RES" | ucode -e 'import * as fs from "fs"; try { let o = json(fs.stdin.read("all")); print(o.ok ? "1" : (o.error ?? "fail")); } catch(e) { print("fail"); }')"
+	if [ "$REQ_OK" != "1" ]; then
+		write_status "error" "送出加入申請失敗：${REQ_OK}"
+		exit 1
+	fi
+
+	write_status "waiting_approve" "已送出加入申請！請在主機網頁點「允許加入 Mesh」（等待最多 90 秒）…"
+	logger -t meshpair "waiting for master approval (mac=${MY_MAC})"
+
+	POLL_BODY="$(ucode -e 'print(sprintf("%J", { action: "poll_approve", mac: ARGV[0], token: ARGV[1] }));' -- "$MY_MAC" "$TOKEN")"
+	ELAPSED=0
+	while [ "$ELAPSED" -lt 95 ]; do
+		sleep 2
+		ELAPSED=$((ELAPSED + 2))
+		RES="$(uclient-fetch -q -T 6 -O - --post-data="$POLL_BODY" "$PAIR_URL" 2>/dev/null || true)"
+		[ -z "$RES" ] && continue
+		ST="$(echo "$RES" | ucode -e 'import * as fs from "fs"; try { let o = json(fs.stdin.read("all")); print(o.status ?? ""); } catch(e) {}')"
+		if [ "$ST" = "approved" ] || [ "$ST" = "rejected" ] || [ "$ST" = "expired" ]; then
+			RESULT_JSON="$RES"
+			break
+		fi
+	done
+fi
+
+if [ -z "$RESULT_JSON" ]; then
+	write_status "error" "等待主機回應逾時，請確認主機配對視窗仍在開啟中後重試。"
+	exit 1
+fi
+
+# Extract pairing_code & optional root_hash cleanly via ucode
+PARSED="$(echo "$RESULT_JSON" | ucode -e '
+import * as fs from "fs";
+try {
+	let o = json(fs.stdin.read("all"));
+	if (o.ok && o.status == "approved" && length(o.pairing_code ?? "")) {
+		print("OK\n" + o.pairing_code + "\n" + (o.root_hash ?? "") + "\n");
+	} else {
+		print("ERR\n" + (o.error ?? "配對遭拒絕或失敗") + "\n");
+	}
+} catch (e) {
+	print("ERR\n無法解析主機回應\n");
+}
+')"
+
+FIRST_LINE="$(echo "$PARSED" | sed -n '1p')"
+if [ "$FIRST_LINE" != "OK" ]; then
+	ERR_MSG="$(echo "$PARSED" | sed -n '2p')"
+	logger -t meshpair "pairing failed: ${ERR_MSG}"
+	write_status "error" "${ERR_MSG:-配對失敗}"
+	exit 1
+fi
+
+PAIRING_CODE="$(echo "$PARSED" | sed -n '2p')"
+ROOT_HASH="$(echo "$PARSED" | sed -n '3p')"
+
+write_status "applying" "主機驗證成功！正在套用 802.11s 無線 Mesh 副機設定…"
+logger -t meshpair "approved! applying join_node"
+
+JOIN_PAYLOAD="$(ucode -e '
+print(sprintf("%J", {
+	code: ARGV[0],
+	ip_mode: ARGV[1],
+	static_ip: ARGV[2],
+	static_mask: ARGV[3],
+	static_gw: ARGV[4],
+	root_hash: ARGV[5]
+}));
+' -- "$PAIRING_CODE" "$IP_MODE" "$STATIC_IP" "$STATIC_MASK" "$STATIC_GW" "$ROOT_HASH")"
+
+JOIN_RES="$(ubus call meshsetup join_node "$JOIN_PAYLOAD" 2>/dev/null || true)"
+JOIN_OK="$(echo "$JOIN_RES" | ucode -e 'import * as fs from "fs"; try { let o = json(fs.stdin.read("all")); print(o.ok ? "1" : "0"); } catch(e) { print("0"); }')"
+
+if [ "$JOIN_OK" = "1" ]; then
+	JOINED=1
+	write_status "done" "已完成自動配對！本機正在切換為 Mesh 副機，約 20 秒後即會自動上線。"
+	logger -t meshpair "join_node succeeded"
+else
+	write_status "error" "套用 Mesh 副機設定失敗，請重試。"
+	logger -t meshpair "join_node failed: ${JOIN_RES}"
+	exit 1
+fi

@@ -1,0 +1,214 @@
+#!/bin/sh
+# Master-side ephemeral 120s wireless pairing channel (2.4G isolated VAP + dedicated uhttpd)
+# Zero 5G interruption; auto-cleans after timeout or stop.
+
+ACTION="$1"
+TAG="$2"
+DURATION="${3:-120}"
+
+PID_WD="/tmp/meshpair-watchdog.pid"
+PID_HTTPD="/tmp/meshpair-uhttpd.pid"
+SESS_FILE="/tmp/meshpair-session.json"
+PEND_FILE="/tmp/meshpair-pending.json"
+WWW_DIR="/tmp/meshpair-www"
+
+find_2g_radio() {
+	for r in $(uci -q show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'); do
+		b="$(uci -q get "wireless.$r.band" 2>/dev/null)"
+		[ "$b" = "2g" ] && { echo "$r"; return 0; }
+	done
+	echo "radio0"
+}
+
+find_status_led() {
+	for l in blue:power blue:status green:status; do
+		[ -d "/sys/class/leds/$l" ] && { echo "$l"; return 0; }
+	done
+	echo ""
+}
+
+led_blink() {
+	local led="$(find_status_led)"
+	[ -n "$led" ] || return 0
+	[ -f "/tmp/meshpair-led-orig" ] || cat "/sys/class/leds/$led/trigger" 2>/dev/null | sed -n 's/.*\[\([^]]*\)\].*/\1/p' > /tmp/meshpair-led-orig
+	echo timer > "/sys/class/leds/$led/trigger" 2>/dev/null || true
+	echo 250 > "/sys/class/leds/$led/delay_on" 2>/dev/null || true
+	echo 250 > "/sys/class/leds/$led/delay_off" 2>/dev/null || true
+}
+
+led_restore() {
+	local led="$(find_status_led)"
+	[ -n "$led" ] || return 0
+	if [ -f "/tmp/meshpair-led-orig" ]; then
+		local orig="$(cat /tmp/meshpair-led-orig 2>/dev/null)"
+		echo "${orig:-default-on}" > "/sys/class/leds/$led/trigger" 2>/dev/null || true
+		[ "${orig:-default-on}" = "none" ] && echo 1 > "/sys/class/leds/$led/brightness" 2>/dev/null || true
+		rm -f /tmp/meshpair-led-orig
+	else
+		echo default-on > "/sys/class/leds/$led/trigger" 2>/dev/null || true
+	fi
+}
+
+cleanup_uci() {
+	local changed=0
+	for s in wireless.meshpair_ap; do
+		if uci -q get "$s" >/dev/null 2>&1; then
+			uci -q delete "$s"
+			changed=1
+		fi
+	done
+	[ "$changed" = "1" ] && uci -q commit wireless
+
+	local nch=0
+	if uci -q get network.meshpair >/dev/null 2>&1; then
+		uci -q delete network.meshpair
+		uci -q commit network
+		nch=1
+	fi
+	if uci -q get dhcp.meshpair >/dev/null 2>&1; then
+		uci -q delete dhcp.meshpair
+		uci -q commit dhcp
+		nch=1
+	fi
+	local fch=0
+	for fs in firewall.meshpair_zone firewall.meshpair_dhcp firewall.meshpair_http; do
+		if uci -q get "$fs" >/dev/null 2>&1; then
+			uci -q delete "$fs"
+			fch=1
+		fi
+	done
+	[ "$fch" = "1" ] && uci -q commit firewall
+	echo "$changed:$nch:$fch"
+}
+
+stop_pair() {
+	if [ -f "$PID_WD" ]; then
+		local wp="$(cat "$PID_WD" 2>/dev/null)"
+		[ -n "$wp" ] && [ "$wp" != "$$" ] && kill "$wp" 2>/dev/null || true
+		rm -f "$PID_WD"
+	fi
+	if [ -f "$PID_HTTPD" ]; then
+		local hp="$(cat "$PID_HTTPD" 2>/dev/null)"
+		[ -n "$hp" ] && kill "$hp" 2>/dev/null || true
+		rm -f "$PID_HTTPD"
+	fi
+	rm -f "$SESS_FILE" "$PEND_FILE"
+	rm -rf "$WWW_DIR"
+
+	local flags="$(cleanup_uci)"
+	local r24="$(find_2g_radio)"
+	case "$flags" in
+		*1*)
+			/etc/init.d/firewall reload >/dev/null 2>&1 || true
+			/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+			/etc/init.d/network reload >/dev/null 2>&1 || true
+			/sbin/wifi reload "$r24" >/dev/null 2>&1 || true
+			;;
+	esac
+	led_restore
+	logger -t meshpair "master pairing window stopped"
+}
+
+start_pair() {
+	[ -n "$TAG" ] || exit 1
+	local r24="$(find_2g_radio)"
+	local ssid="_MSHPAIR_${TAG}"
+	local psk="$(printf 'AGY-MESH-PAIR-V1:%s' "$TAG" | sha256sum | cut -c1-20)"
+
+	# Kill any previous watchdog/uhttpd first without clearing the new session file
+	if [ -f "$PID_WD" ]; then
+		kill "$(cat "$PID_WD" 2>/dev/null)" 2>/dev/null || true
+		rm -f "$PID_WD"
+	fi
+	if [ -f "$PID_HTTPD" ]; then
+		kill "$(cat "$PID_HTTPD" 2>/dev/null)" 2>/dev/null || true
+		rm -f "$PID_HTTPD"
+	fi
+
+	# Isolated L3 network 169.254.77.1/24 (no LAN/WAN forwarding)
+	uci -q batch <<EOF
+set network.meshpair=interface
+set network.meshpair.proto='static'
+set network.meshpair.ipaddr='169.254.77.1'
+set network.meshpair.netmask='255.255.255.0'
+commit network
+set dhcp.meshpair=dhcp
+set dhcp.meshpair.interface='meshpair'
+set dhcp.meshpair.start='10'
+set dhcp.meshpair.limit='40'
+set dhcp.meshpair.leasetime='2m'
+set dhcp.meshpair.dhcpv6='disabled'
+set dhcp.meshpair.ra='disabled'
+commit dhcp
+set firewall.meshpair_zone=zone
+set firewall.meshpair_zone.name='meshpair'
+set firewall.meshpair_zone.network='meshpair'
+set firewall.meshpair_zone.input='REJECT'
+set firewall.meshpair_zone.output='ACCEPT'
+set firewall.meshpair_zone.forward='REJECT'
+set firewall.meshpair_dhcp=rule
+set firewall.meshpair_dhcp.name='Allow-MeshPair-DHCP'
+set firewall.meshpair_dhcp.src='meshpair'
+set firewall.meshpair_dhcp.proto='udp'
+set firewall.meshpair_dhcp.dest_port='67-68'
+set firewall.meshpair_dhcp.target='ACCEPT'
+set firewall.meshpair_http=rule
+set firewall.meshpair_http.name='Allow-MeshPair-HTTP'
+set firewall.meshpair_http.src='meshpair'
+set firewall.meshpair_http.proto='tcp'
+set firewall.meshpair_http.dest_port='18443'
+set firewall.meshpair_http.target='ACCEPT'
+commit firewall
+set wireless.meshpair_ap=wifi-iface
+set wireless.meshpair_ap.device='${r24}'
+set wireless.meshpair_ap.network='meshpair'
+set wireless.meshpair_ap.mode='ap'
+set wireless.meshpair_ap.ssid='${ssid}'
+set wireless.meshpair_ap.encryption='psk2'
+set wireless.meshpair_ap.key='${psk}'
+set wireless.meshpair_ap.isolate='1'
+set wireless.meshpair_ap.disabled='0'
+commit wireless
+EOF
+
+	# Reload ONLY 2.4G radio + network/dnsmasq/firewall (zero 5G interruption!)
+	/etc/init.d/network reload >/dev/null 2>&1 || true
+	/etc/init.d/firewall reload >/dev/null 2>&1 || true
+	/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+	/sbin/wifi reload "$r24" >/dev/null 2>&1 || true
+
+	# Prepare isolated CGI docroot & spawn dedicated uhttpd on 169.254.77.1:18443
+	mkdir -p "$WWW_DIR/cgi-bin"
+	ln -sf /usr/libexec/meshpair-cgi "$WWW_DIR/cgi-bin/meshpair"
+
+	local waited=0
+	while [ "$waited" -lt 15 ]; do
+		ip -4 addr show | grep -q '169\.254\.77\.1/' && break
+		sleep 1
+		waited=$((waited + 1))
+	done
+
+	/usr/sbin/uhttpd -f -p 169.254.77.1:18443 -h "$WWW_DIR" -c /cgi-bin -T 15 -t 20 </dev/null >/dev/null 2>&1 &
+	echo "$!" > "$PID_HTTPD"
+
+	led_blink
+	logger -t meshpair "master pairing window started (${ssid}, ${DURATION}s)"
+
+	# Auto-stop watchdog
+	echo "$$" > "$PID_WD"
+	sleep "$DURATION"
+	if [ -f "$PID_WD" ] && [ "$(cat "$PID_WD" 2>/dev/null)" = "$$" ]; then
+		stop_pair
+	fi
+}
+
+case "$ACTION" in
+	start) start_pair ;;
+	stop) stop_pair ;;
+	boot-cleanup)
+		rm -f "$PID_WD" "$PID_HTTPD" "$SESS_FILE" "$PEND_FILE"
+		rm -rf "$WWW_DIR"
+		cleanup_uci >/dev/null
+		;;
+	*) exit 1 ;;
+esac

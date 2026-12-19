@@ -1,0 +1,6 @@
+#!/bin/sh /etc/rc.common
+START=97
+
+start() {
+	[ -x /usr/libexec/meshpair-master ] && /usr/libexec/meshpair-master boot-cleanup
+}

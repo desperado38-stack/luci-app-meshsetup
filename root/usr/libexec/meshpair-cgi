@@ -1,0 +1,156 @@
+#!/usr/bin/ucode
+'use strict';
+import * as fs from 'fs';
+
+const SESSION_FILE = '/tmp/meshpair-session.json';
+const PENDING_FILE = '/tmp/meshpair-pending.json';
+
+function reply(obj) {
+	print('Status: 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n\r\n');
+	print(sprintf('%J\n', obj));
+}
+
+function read_json_file(path) {
+	let raw = fs.readfile(path);
+	if (!raw || !length(trim(raw))) return null;
+	try { return json(raw); } catch (e) { return null; }
+}
+
+function write_json_file(path, obj) {
+	let tmp = path + '.tmp.' + time();
+	fs.writefile(tmp, sprintf('%J\n', obj));
+	fs.rename(tmp, path);
+}
+
+function read_post_json() {
+	let clen = +(getenv('CONTENT_LENGTH') ?? 0);
+	if (clen > 8192) return {};
+	let raw = fs.stdin.read(clen > 0 ? clen : 8192);
+	if (!raw || !length(trim(raw))) return {};
+	try {
+		let obj = json(raw);
+		return type(obj) == 'object' ? obj : {};
+	} catch (e) {
+		return {};
+	}
+}
+
+let sess = read_json_file(SESSION_FILE);
+if (type(sess) != 'object' || !sess.active || time() > +(sess.expires ?? 0)) {
+	reply({ ok: false, status: 'expired', error: '主機配對視窗已關閉或逾期' });
+	exit(0);
+}
+
+let req = read_post_json();
+let act = '' + (req.action ?? '');
+let mac = lc(trim('' + (req.mac ?? '')));
+let model = trim('' + (req.model ?? 'OpenWrt 副機'));
+if (length(model) > 48) model = substr(model, 0, 48);
+
+if (act == 'claim_pin') {
+	let pin = replace(trim('' + (req.pin ?? '')), /[^0-9]/g, '');
+	let tries = +(sess.attempts ?? 0);
+	if (tries >= 5) {
+		sess.active = false;
+		write_json_file(SESSION_FILE, sess);
+		system('/usr/bin/setsid /usr/libexec/meshpair-master stop </dev/null >/dev/null 2>&1 &');
+		reply({ ok: false, status: 'locked', error: '短碼錯誤次數過多，主機已自動關閉配對視窗' });
+		exit(0);
+	}
+	if (!length(pin) || pin != ('' + sess.pin)) {
+		sess.attempts = tries + 1;
+		write_json_file(SESSION_FILE, sess);
+		let left = 5 - sess.attempts;
+		if (left <= 0) {
+			sess.active = false;
+			write_json_file(SESSION_FILE, sess);
+			system('/usr/bin/setsid /usr/libexec/meshpair-master stop </dev/null >/dev/null 2>&1 &');
+		}
+		reply({ ok: false, status: 'bad_pin', error: '6 位數短碼不正確（剩餘 ' + (left > 0 ? left : 0) + ' 次）' });
+		exit(0);
+	}
+	// PIN verified! Return pairing_code (+ optional root_hash) and schedule graceful close
+	let resp = {
+		ok: true,
+		status: 'approved',
+		pairing_code: '' + (sess.pairing_code ?? '')
+	};
+	if (sess.sync_pw && length('' + (sess.root_hash ?? '')))
+		resp.root_hash = '' + sess.root_hash;
+	reply(resp);
+	system('/usr/bin/setsid /bin/sh -c "sleep 12; /usr/libexec/meshpair-master stop" </dev/null >/dev/null 2>&1 &');
+	exit(0);
+}
+
+if (act == 'request_approve') {
+	if (!match(mac, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) {
+		reply({ ok: false, error: '無效的副機 MAC 位址' });
+		exit(0);
+	}
+	let token = trim('' + (req.token ?? ''));
+	if (length(token) < 8 || length(token) > 64) {
+		reply({ ok: false, error: '無效的配對權杖' });
+		exit(0);
+	}
+	let list = read_json_file(PENDING_FILE);
+	if (type(list) != 'array') list = [];
+	let out = [];
+	let now = time();
+	for (let item in list) {
+		if (type(item) != 'object') continue;
+		if (now - +(item.ts ?? 0) > 150) continue;
+		if (lc('' + (item.mac ?? '')) == mac) continue;
+		push(out, item);
+	}
+	if (length(out) >= 10)
+		out = slice(out, length(out) - 9);
+	push(out, {
+		mac: mac,
+		model: model,
+		token: token,
+		ts: now,
+		status: 'pending',
+		delivered: false
+	});
+	write_json_file(PENDING_FILE, out);
+	reply({ ok: true, status: 'pending' });
+	exit(0);
+}
+
+if (act == 'poll_approve') {
+	let token = trim('' + (req.token ?? ''));
+	let list = read_json_file(PENDING_FILE);
+	if (type(list) != 'array') list = [];
+	let found = null;
+	for (let item in list) {
+		if (type(item) == 'object' && lc('' + (item.mac ?? '')) == mac && ('' + (item.token ?? '')) == token) {
+			found = item;
+			break;
+		}
+	}
+	if (!found) {
+		reply({ ok: false, status: 'missing', error: '找不到此次配對申請' });
+		exit(0);
+	}
+	if (found.status == 'approved') {
+		found.delivered = true;
+		write_json_file(PENDING_FILE, list);
+		let resp = {
+			ok: true,
+			status: 'approved',
+			pairing_code: '' + (sess.pairing_code ?? '')
+		};
+		if (sess.sync_pw && length('' + (sess.root_hash ?? '')))
+			resp.root_hash = '' + sess.root_hash;
+		reply(resp);
+		exit(0);
+	}
+	if (found.status == 'rejected') {
+		reply({ ok: false, status: 'rejected', error: '主機已拒絕此次加入申請' });
+		exit(0);
+	}
+	reply({ ok: true, status: 'pending' });
+	exit(0);
+}
+
+reply({ ok: false, error: 'unknown action' });

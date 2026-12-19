@@ -1,0 +1,15 @@
+#!/bin/sh
+# Physical WPS / Mesh button handler (NO legacy Wi-Fi WPS protocol!)
+# Long-press 2..10s on an unpaired satellite triggers Mode 1 automatic Mesh discovery & approval request.
+
+[ "$ACTION" = "released" ] || exit 0
+SEEN="${SEEN:-0}"
+[ "$SEEN" -ge 2 ] && [ "$SEEN" -le 10 ] || exit 0
+
+ROLE="$(uci -q get meshsetup.main.role 2>/dev/null)"
+[ "$ROLE" = "master" ] && exit 0
+[ "$ROLE" = "node" ] && exit 0
+
+logger -t meshpair "WPS/Mesh button held ${SEEN}s on unpaired device -> starting auto-pair search"
+/usr/bin/setsid /usr/libexec/meshpair-client button </dev/null >/dev/null 2>&1 &
+exit 0
