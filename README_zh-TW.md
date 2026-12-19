@@ -129,11 +129,23 @@ sh uninstall.sh
 
 ---
 
-## 實機測試環境
+## 相容性與實機驗證狀態
 
-- **CMCC RAX3000M**（MediaTek MT7981，OpenWrt 24.10.7，WAN 裝置 `eth1`）— 主機
-- **ASUS RT-AX1800S V2 / RT-AX57M**（MediaTek MT7981，ImmortalWrt 25.12.2，WAN 裝置 `wan`）— 副機
+### 已實機完整驗證
+- **CMCC RAX3000M**（MediaTek MT7981 / `mt76`，OpenWrt 24.10.7，WAN 裝置 `eth1`）— 主機
+- **ASUS RT-AX1800S V2 / RT-AX57M**（MediaTek MT7981 / `mt76`，ImmortalWrt 25.12.2，WAN 裝置 `wan`）— 副機
 - 實測 5G 802.11s 頻道 149 回程協商速率 **960～1200 Mbps**（`80 MHz HE-MCS 9–11`）、延遲 `< 1.2 ms`，2.4G 配對期間 5G 網路零掉包。
+
+### 其他平台相容性說明（尚未實機測試，歡迎回報！）
+
+| 平台／驅動 | 狀態 | 注意事項 |
+|---|---|---|
+| **MediaTek MT7986 / MT7621 / MT7622（`mt76`）** | 預期可直接相容（未實測） | 與 MT7981 同為 `mt76` + DSA 架構，安裝 `wpad-mesh-openssl` 即可。 |
+| **Qualcomm IPQ / Atheros（`ath9k`、`ath10k`、`ath11k`、`ath12k`）** | 未實測 | 已自動相容不同機型的 `2g`/`5g` radio 編號順序。使用 **`ath10k`** 時，需將預設 `-ct` 韌體（`ath10k-firmware-*-ct`）換成主線非 `-ct` 韌體才支援 `mesh point + AP` 並存。 |
+| **舊款非 DSA（`swconfig`）老機型** | 部分受限 | 自動 WAN 孔橋接與 STP 針對現代 OpenWrt DSA `config device`（`br-lan`）設計。 |
+| **x86 / x86_64 軟路由** | 視無線網卡而定 | 多數 Intel Wi-Fi 卡不支援 5 GHz AP / 802.11s，需搭配支援 `mesh point` 的網卡（如 `mt7915`/`mt7916`/`ath11k`）。 |
+
+歡迎在其他晶片平台或機型上實測後開 Issue 或 PR 回報測試結果！
 
 ---
 

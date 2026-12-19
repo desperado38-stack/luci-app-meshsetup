@@ -65,6 +65,16 @@ led_restore() {
 	fi
 }
 
+find_2g_radio() {
+	for r in $(uci -q show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'); do
+		b="$(uci -q get "wireless.$r.band" 2>/dev/null)"
+		[ "$b" = "2g" ] && { echo "$r"; return 0; }
+	done
+	echo "radio0"
+}
+
+RADIO2G="$(find_2g_radio)"
+
 cleanup() {
 	if [ -f "$WPA_PID" ]; then
 		kill "$(cat "$WPA_PID" 2>/dev/null)" 2>/dev/null || true
@@ -74,7 +84,7 @@ cleanup() {
 	iw dev mpsta0 del 2>/dev/null || true
 	if [ "$JOINED" != "1" ] && [ "$AP2G_WAS_UP" = "1" ] && [ -n "$AP2G" ]; then
 		ip link set "$AP2G" up 2>/dev/null || true
-		/sbin/wifi up radio0 >/dev/null 2>&1 || true
+		/sbin/wifi up "$RADIO2G" >/dev/null 2>&1 || true
 	fi
 	led_restore
 	rm -f "$LOCK_PID"
@@ -192,7 +202,7 @@ iw phy "$PHY2G" interface add mpsta0 type managed 2>/dev/null || {
 }
 ip link set mpsta0 up 2>/dev/null || true
 
-CC="$(uci -q get wireless.radio0.country 2>/dev/null)"
+CC="$(uci -q get "wireless.${RADIO2G}.country" 2>/dev/null)"
 [ -n "$CC" ] && [ "$CC" != "00" ] || CC="US"
 cat > "$WPA_CONF" <<EOF
 country=${CC}

@@ -555,22 +555,16 @@ function get_bridge_backhaul_info(mesh_dev) {
 		}
 	}
 
-	// Parse bridge FDB to tell whether each remote MAC is currently reached via wired Ethernet or wireless Mesh
+	// Parse bridge FDB via brctl (or iproute2 `bridge fdb` fallback) to tell wired vs wireless backhaul
 	let fdb_exact = {};
 	let fdb_suf = {};
-	let macs_out = run_cmd('brctl showmacs br-lan 2>/dev/null');
-	for (let line in split(macs_out, '\n')) {
-		let cols = split(trim(line), /\s+/);
-		if (length(cols) < 4) continue;
-		if (!match(cols[0], /^\d+$/) || cols[2] == 'yes') continue;
-		let pno = +cols[0];
-		let mac = lc(cols[1]);
-		if (!match(mac, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) continue;
-		let pinfo = ports_by_no[pno];
-		if (!pinfo) continue;
-		let age = +cols[3];
+	let ports_by_name = {};
+	for (let k in ports_by_no)
+		ports_by_name[ports_by_no[k].name] = ports_by_no[k];
+
+	let record_fdb = (mac, pinfo, age) => {
+		if (!pinfo) return;
 		let entry = { port: pinfo, age: age };
-		// Prefer active non-wifi wired port over wireless port if both exist in FDB
 		let prev = fdb_exact[mac];
 		if (!prev || (!pinfo.is_wifi && prev.port.is_wifi) || (pinfo.is_wifi == prev.port.is_wifi && age < prev.age))
 			fdb_exact[mac] = entry;
@@ -578,6 +572,28 @@ function get_bridge_backhaul_info(mesh_dev) {
 		let prevs = fdb_suf[suf];
 		if (!prevs || (!pinfo.is_wifi && prevs.port.is_wifi) || (pinfo.is_wifi == prevs.port.is_wifi && age < prevs.age))
 			fdb_suf[suf] = entry;
+	};
+
+	let macs_out = run_cmd('brctl showmacs br-lan 2>/dev/null');
+	let parsed_any = false;
+	for (let line in split(macs_out, '\n')) {
+		let cols = split(trim(line), /\s+/);
+		if (length(cols) < 4) continue;
+		if (!match(cols[0], /^\d+$/) || cols[2] == 'yes') continue;
+		let pno = +cols[0];
+		let mac = lc(cols[1]);
+		if (!match(mac, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) continue;
+		parsed_any = true;
+		record_fdb(mac, ports_by_no[pno], +cols[3]);
+	}
+	if (!parsed_any) {
+		let fdb_out = run_cmd('bridge fdb show br br-lan 2>/dev/null');
+		for (let line in split(fdb_out, '\n')) {
+			if (index(line, 'permanent') >= 0) continue;
+			let m = match(line, /^([0-9a-fA-F:]{17})\s+dev\s+(\S+)/);
+			if (!m) continue;
+			record_fdb(lc(m[1]), ports_by_name[m[2]], 0);
+		}
 	}
 
 	let uplink = { mode: 'wireless', port: mesh_dev ?? '', speed: 0 };

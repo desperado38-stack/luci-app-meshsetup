@@ -129,11 +129,23 @@ sh uninstall.sh
 
 ---
 
-## Tested Hardware
+## Compatibility & Tested Hardware
 
-- **CMCC RAX3000M** (MediaTek MT7981, OpenWrt 24.10.7, WAN `eth1`) — Master
-- **ASUS RT-AX1800S V2 / RT-AX57M** (MediaTek MT7981, ImmortalWrt 25.12.2, WAN `wan`) — Satellite
-- Real-world 5G 802.11s backhaul throughput: **960–1200 Mbps** PHY link (`80 MHz HE-MCS 9–11`), `< 1.2 ms` ping latency, zero 5G drop during 2.4G onboarding.
+### Verified on Real Hardware
+- **CMCC RAX3000M** (MediaTek MT7981 / `mt76`, OpenWrt 24.10.7, WAN `eth1`) — Master
+- **ASUS RT-AX1800S V2 / RT-AX57M** (MediaTek MT7981 / `mt76`, ImmortalWrt 25.12.2, WAN `wan`) — Satellite
+- Real-world 5G 802.11s backhaul: **960–1200 Mbps** PHY link (`80 MHz HE-MCS 9–11`), `< 1.2 ms` latency, zero 5G drop during 2.4G onboarding.
+
+### Other Platforms (Untested — Community Reports Welcome!)
+
+| Platform / Driver | Status | Notes & Caveats |
+|---|---|---|
+| **MediaTek MT7986 / MT7621 / MT7622 (`mt76`)** | Expected to work (untested) | Same `mt76` + DSA stack as MT7981; requires `wpad-mesh-openssl`. |
+| **Qualcomm IPQ / Atheros (`ath9k`, `ath10k`, `ath11k`, `ath12k`)** | Untested | Dynamically detects `2g`/`5g` radio order (`radio0` vs `radio1`). For **`ath10k`**, replace `-ct` firmware/kmod (`ath10k-firmware-*-ct`) with mainline non-`-ct` firmware for `mesh point + AP` support. |
+| **Legacy non-DSA (`swconfig`) devices** | Limited | Automatic WAN-port bridging & STP target modern DSA `config device` (`br-lan`) bridges (OpenWrt 21.02+). |
+| **x86 / x86_64** | Wi-Fi card dependent | Most Intel Wi-Fi cards do **not** support 5 GHz AP/802.11s mode; requires a `mesh point`-capable card (e.g., `mt7915`/`mt7916`/`ath11k`). |
+
+If you test `luci-app-meshsetup` on another chipset or router model, please open an Issue or PR to share your results!
 
 ---
 
