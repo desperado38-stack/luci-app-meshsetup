@@ -1,0 +1,210 @@
+#!/usr/bin/ucode
+'use strict';
+import * as fs from 'fs';
+import { cursor } from 'uci';
+
+const NONCE_FILE = '/tmp/mesh-sync-nonces.json';
+const PLAN_FILE = '/tmp/mesh-chan-plan.json';
+
+function reply(code, obj) {
+	let status = (code == 200) ? '200 OK' : (code == 403 ? '403 Forbidden' : '400 Bad Request');
+	print('Status: ' + status + '\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n\r\n');
+	print(sprintf('%J\n', obj));
+}
+
+function run_cmd(cmd) {
+	let p = fs.popen(cmd, 'r');
+	if (!p) return '';
+	let out = p.read('all') ?? '';
+	p.close();
+	return out;
+}
+
+function random_hex(bytes) {
+	let hexch = '0123456789abcdef';
+	let f = fs.open('/dev/urandom', 'r');
+	let raw = f ? f.read(bytes) : null;
+	if (f) f.close();
+	let out = '';
+	for (let i = 0; i < bytes; i++) {
+		let b = (raw && i < length(raw)) ? ord(raw, i) : ((time() + i * 53) & 255);
+		out += substr(hexch, (b >> 4) & 15, 1) + substr(hexch, b & 15, 1);
+	}
+	return out;
+}
+
+function sha256_hex(str) {
+	let tmp = '/tmp/.ms-h-' + time() + '-' + random_hex(4);
+	fs.writefile(tmp, str);
+	fs.chmod(tmp, 0600);
+	let out = run_cmd('sha256sum ' + tmp + ' 2>/dev/null');
+	fs.unlink(tmp);
+	let m = match(out, /^([0-9a-f]{64})/);
+	return m ? m[1] : '';
+}
+
+function read_json_file(path) {
+	let raw = fs.readfile(path);
+	if (!raw || !length(trim(raw))) return null;
+	try { return json(raw); } catch (e) { return null; }
+}
+
+function write_json_file(path, obj) {
+	let tmp = path + '.tmp.' + random_hex(4);
+	fs.writefile(tmp, sprintf('%J\n', obj));
+	fs.chmod(tmp, 0600);
+	fs.rename(tmp, path);
+}
+
+function read_post_json() {
+	let clen = +(getenv('CONTENT_LENGTH') ?? 0);
+	if (clen > 8192) return {};
+	let raw = fs.stdin.read(clen > 0 ? clen : 8192);
+	if (!raw || !length(trim(raw))) return {};
+	try {
+		let o = json(raw);
+		return type(o) == 'object' ? o : {};
+	} catch (e) {
+		return {};
+	}
+}
+
+function xor_crypt_b64(plaintext, key, nonce) {
+	let plain_len = length(plaintext);
+	let keystream = [];
+	let blk = 0;
+	while (length(keystream) < plain_len) {
+		let h = sha256_hex(key + ':enc:' + nonce + ':' + blk);
+		for (let i = 0; i < 64 && length(keystream) < plain_len; i += 2)
+			push(keystream, hex(substr(h, i, 2)));
+		blk++;
+	}
+	let cipher = '';
+	for (let i = 0; i < plain_len; i++)
+		cipher += chr((ord(plaintext, i) ^ keystream[i]) & 255);
+	return b64enc(cipher);
+}
+
+function get_master_wireless_snapshot(cfg) {
+	let r5 = null, r24 = null;
+	let radios = {};
+	cfg.foreach('wireless', 'wifi-device', (s) => {
+		let name = s['.name'];
+		let band = lc('' + (s.band ?? ''));
+		let ch = +(s.channel ?? 0);
+		let is5 = (band == '5g' || ch >= 36);
+		let is24 = (band == '2g' || (!is5 && band != '6g'));
+		radios[name] = s;
+		if (is5 && !r5) r5 = name;
+		if (is24 && !r24) r24 = name;
+	});
+	let if5 = null, if24 = null;
+	cfg.foreach('wireless', 'wifi-iface', (s) => {
+		if (s['.name'] == 'meshpair_ap' || (s.mode ?? 'ap') != 'ap') return;
+		if (s.device == r5 && !if5) if5 = s;
+		else if (s.device == r24 && !if24) if24 = s;
+	});
+	let r5_s = r5 ? radios[r5] : {};
+	let cc = uc(trim('' + (r5_s?.country ?? 'US')));
+	if (!match(cc, /^[A-Z]{2}$/) || cc == '00') cc = 'US';
+	let default_ch = (cc == 'TW' || cc == 'US' || cc == 'CA' || cc == 'CN' || cc == 'AU' || cc == 'HK' || cc == 'SG' || cc == 'KR') ? '149' : '36';
+	let ch = trim('' + (r5_s?.channel ?? default_ch));
+	let ht = trim('' + (r5_s?.htmode ?? 'HE80'));
+	if (ht == 'HE160') ht = 'HE80';
+	else if (ht == 'VHT160') ht = 'VHT80';
+
+	let s5 = '' + (if5?.ssid ?? '');
+	let s2 = '' + (if24?.ssid ?? '');
+	let wk = '' + (if5?.key ?? if24?.key ?? '');
+	let en = lc('' + (if5?.encryption ?? if24?.encryption ?? 'sae-mixed'));
+	let mg = (length(s5) > 0 && s5 == s2);
+
+	let snap = {
+		v: 1,
+		id: '' + (cfg.get('meshsetup', 'main', 'mesh_id') ?? ''),
+		ch: ch,
+		ht: ht,
+		cc: cc,
+		s5: s5,
+		s2: s2,
+		wk: wk,
+		en: en,
+		mg: mg
+	};
+	let plan = read_json_file(PLAN_FILE);
+	if (type(plan) == 'object' && +(plan.switch_at ?? 0) > time())
+		snap.plan = plan;
+	return snap;
+}
+
+let cfg = cursor();
+let role = lc('' + (cfg.get('meshsetup', 'main', 'role') ?? 'off'));
+let mkey = '' + (cfg.get('meshsetup', 'main', 'mesh_key') ?? '');
+if (role != 'master' || length(mkey) < 8) {
+	reply(403, { ok: false, error: 'sync disabled on this node' });
+	exit(0);
+}
+
+let req = read_post_json();
+let act = '' + (req.action ?? '');
+
+if (act == 'challenge') {
+	let now = time();
+	let nonces = read_json_file(NONCE_FILE);
+	if (type(nonces) != 'object') nonces = {};
+	let cleaned = {};
+	let count = 0;
+	for (let k in nonces) {
+		if (now - +(nonces[k] ?? 0) <= 45 && count < 32) {
+			cleaned[k] = nonces[k];
+			count++;
+		}
+	}
+	let n = random_hex(12);
+	cleaned[n] = now;
+	write_json_file(NONCE_FILE, cleaned);
+	reply(200, { ok: true, nonce: n });
+	exit(0);
+}
+
+if (act == 'sync') {
+	let nonce = lc(trim('' + (req.nonce ?? '')));
+	let mac = lc(trim('' + (req.mac ?? '')));
+	let sig = lc(trim('' + (req.sig ?? '')));
+	let cur_rev = lc(trim('' + (req.rev ?? '')));
+
+	if (!match(nonce, /^[0-9a-f]{24}$/) || !match(mac, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/) || !match(sig, /^[0-9a-f]{64}$/)) {
+		reply(403, { ok: false, error: 'unauthorized' });
+		exit(0);
+	}
+
+	let nonces = read_json_file(NONCE_FILE);
+	let now = time();
+	if (type(nonces) != 'object' || nonces[nonce] == null || (now - +(nonces[nonce])) > 45) {
+		reply(403, { ok: false, error: 'invalid or expired nonce' });
+		exit(0);
+	}
+	delete nonces[nonce];
+	write_json_file(NONCE_FILE, nonces);
+
+	let expected = sha256_hex(mkey + ':' + nonce + ':' + mac + ':' + mkey);
+	if (!length(expected) || sig != expected) {
+		reply(403, { ok: false, error: 'invalid signature' });
+		exit(0);
+	}
+
+	let snap = get_master_wireless_snapshot(cfg);
+	let snap_json = sprintf('%J', snap);
+	let rev = substr(sha256_hex(snap_json), 0, 16);
+
+	if (cur_rev == rev && snap.plan == null) {
+		reply(200, { ok: true, changed: false, rev: rev });
+		exit(0);
+	}
+
+	let enc_b64 = xor_crypt_b64(snap_json, mkey, nonce);
+	reply(200, { ok: true, changed: true, rev: rev, data: enc_b64 });
+	exit(0);
+}
+
+reply(400, { ok: false, error: 'unknown action' });

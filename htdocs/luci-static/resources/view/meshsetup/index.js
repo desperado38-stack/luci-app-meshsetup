@@ -29,6 +29,9 @@ var callAutoJoin = rpc.declare({
 	params: ['mode', 'ssid', 'freq', 'pin', 'ip_mode', 'static_ip', 'static_mask', 'static_gw'],
 	expect: {}
 });
+var callConfirmRollback = rpc.declare({ object: 'meshsetup', method: 'confirm_rollback', expect: {} });
+var callTriggerRollback = rpc.declare({ object: 'meshsetup', method: 'trigger_rollback', expect: {} });
+var callScheduleChannel = rpc.declare({ object: 'meshsetup', method: 'schedule_channel', params: ['channel'], expect: {} });
 
 var I18N = {
 	zh: {
@@ -155,7 +158,31 @@ var I18N = {
 		msgSynced: '已同步最新主機配對碼（Mesh ID：%s），無線網路正在重載，約 10～15 秒恢復連線。',
 		msgJoined: '已套用 802.11s Mesh 副機設定！約 15～30 秒將自動連線。本機專屬管理網址：%s',
 		msgLeftMaster: '已停用 Mesh 主機回程介面，原本 Wi-Fi 與上網設定維持不變。',
-		msgLeftNode: '已退出 Mesh 並還原為獨立路由器模式（IP：192.168.1.1，DHCP 與原始 WAN 孔已恢復）。'
+		msgLeftNode: '已退出 Mesh 並還原為獨立路由器模式（IP：192.168.1.1，DHCP 與原始 WAN 孔已恢復）。',
+		rbTitle: '失聯自動回滾保護啟用中 · 剩餘 %s 秒',
+		rbDesc: '若倒數結束前仍無法連上 Mesh 主機，將自動還原套用前的舊設定。',
+		btnKeepCfg: '保留新設定',
+		btnRestoreNow: '立即還原舊設定',
+		msgRbKept: '已確認保留目前設定並解除回滾倒數。',
+		msgRbTriggered: '已啟動還原舊設定，網路正在重新載入…',
+		rowAutoSync: '設定自動同步',
+		rowAutoSyncMaster: '已啟用 · Challenge 驗證加密 · 副機每 30 秒同步',
+		rowSyncStatus: '自動同步狀態',
+		syncOkText: '正常 · 版本 %s · 每 30 秒自動檢查',
+		syncRescueText: '主機離線 >10 分 · 已開啟 192.168.1.1 救援入口',
+		syncOfflineText: '離線 %s 秒（自動重連／掃頻中）',
+		syncWaitingText: '等待首次同步…',
+		rowGuard: '斷線保護',
+		guardText: '180 秒自動回滾 · 10 分鐘救援 192.168.1.1',
+		chanPlanBadge: ' · 即將切換至 Ch %s（%s 秒後）',
+		chanSummary: '全網同步切換 5G 頻道（先通知副機，45 秒後一起切）',
+		chanLabel: '目標頻道（非 DFS）：',
+		chanHighPwr: '（高功率推薦）',
+		chanLowBand: '（低頻段）',
+		btnScheduleCh: '通知副機並同步切換（45 秒後）',
+		btnChCountdown: '切換倒數 %s 秒',
+		msgChScheduled: '已排程全網同步切換至 Ch %s！副機將於 45 秒內收到通知並與主機同時切換。',
+		msgChFailed: '排程切換失敗'
 	},
 	en: {
 		title: '802.11s Wireless Mesh Setup',
@@ -281,7 +308,31 @@ var I18N = {
 		msgSynced: 'Synced latest pairing code (Mesh ID: %s). Wi-Fi reloading (~15s).',
 		msgJoined: 'Mesh Satellite settings applied! Will connect in ~15–30s. Management URL: %s',
 		msgLeftMaster: 'Mesh Master backhaul disabled. Existing WAN & Wi-Fi unchanged.',
-		msgLeftNode: 'Left Mesh and restored standalone router mode (192.168.1.1, DHCP & WAN restored).'
+		msgLeftNode: 'Left Mesh and restored standalone router mode (192.168.1.1, DHCP & WAN restored).',
+		rbTitle: 'Auto-Rollback Guard Active · %ss remaining',
+		rbDesc: 'If the Mesh Master remains unreachable when the countdown ends, previous settings will be restored automatically.',
+		btnKeepCfg: 'Keep New Settings',
+		btnRestoreNow: 'Rollback Now',
+		msgRbKept: 'Confirmed current settings and disarmed rollback guard.',
+		msgRbTriggered: 'Manual rollback started — reloading network…',
+		rowAutoSync: 'Config Auto-Sync',
+		rowAutoSyncMaster: 'Enabled · Challenge-Auth Encrypted · Satellites poll every 30s',
+		rowSyncStatus: 'Auto-Sync Status',
+		syncOkText: 'Synced · rev %s · checks every 30s',
+		syncRescueText: 'Master offline >10m · Rescue IP 192.168.1.1 active',
+		syncOfflineText: 'Offline %ss (auto-reconnecting / hunting channel)',
+		syncWaitingText: 'Waiting for first sync…',
+		rowGuard: 'Offline Guard',
+		guardText: '180s auto-rollback · 10m rescue 192.168.1.1',
+		chanPlanBadge: ' · Switching to Ch %s in %ss',
+		chanSummary: 'Coordinated Global 5G Channel Switch (notifies satellites, switches in 45s)',
+		chanLabel: 'Target Non-DFS Channel: ',
+		chanHighPwr: ' (High Power)',
+		chanLowBand: ' (Lower Band)',
+		btnScheduleCh: 'Notify & Switch Together (45s)',
+		btnChCountdown: 'Switching in %ss',
+		msgChScheduled: 'Scheduled global switch to Ch %s! Satellites will receive the plan and switch together in 45s.',
+		msgChFailed: 'Failed to schedule channel switch'
 	}
 };
 
@@ -361,6 +412,7 @@ return view.extend({
 			confirmLeave: false,
 			okMsg: '',
 			errMsg: '',
+			targetCh: (initial && initial.channel) ? String(initial.channel) : '149',
 			pollTick: 0
 		};
 
@@ -430,7 +482,9 @@ return view.extend({
 			if (state.busy || state.showResync) return Promise.resolve();
 			var ps = (state.info && state.info.pair_session) ? state.info.pair_session : {};
 			var cp = (state.info && state.info.client_pair) ? state.info.client_pair : {};
-			var fastMode = !!(ps.active || cp.running);
+			var rb = (state.info && state.info.rollback) ? state.info.rollback : {};
+			var sy = (state.info && state.info.sync) ? state.info.sync : {};
+			var fastMode = !!(ps.active || cp.running || rb.armed || (sy.planned_in > 0));
 
 			if (!force) {
 				state.pollTick++;
@@ -805,6 +859,50 @@ return view.extend({
 				mainBody.push(E('div', { 'class': 'ms-err-box', 'style': 'margin-top:0;margin-bottom:14px' }, [t('noMeshPkg')]));
 			}
 
+			var rb = info.rollback || {};
+			if (rb.armed) {
+				mainBody.push(E('div', { 'class': 'ms-subcard', 'style': 'margin-bottom:14px;border:1.5px solid #d97706;background:rgba(217,119,6,0.08)' }, [
+					E('div', { 'style': 'display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px' }, [
+						E('div', {}, [
+							E('strong', { 'style': 'font-size:13.5px;display:block;margin-bottom:2px' }, [t('rbTitle', rb.remaining || 0)]),
+							E('div', { 'style': 'font-size:12.5px;color:var(--mf-muted,#6e7781)' }, [t('rbDesc')])
+						]),
+						E('div', { 'class': 'ms-actions' }, [
+							E('button', {
+								'type': 'button',
+								'class': 'ms-btn-primary',
+								'style': 'padding:6px 14px;font-size:12.5px',
+								'disabled': state.busy ? 'disabled' : null,
+								'click': function() {
+									state.busy = true; renderAll();
+									callConfirmRollback().then(function() {
+										state.busy = false;
+										state.info.rollback = { armed: false, remaining: 0 };
+										state.okMsg = t('msgRbKept');
+										renderAll();
+									}).catch(function() { state.busy = false; renderAll(); });
+								}
+							}, [t('btnKeepCfg')]),
+							E('button', {
+								'type': 'button',
+								'class': 'ms-btn-ghost ms-btn-danger',
+								'style': 'padding:6px 12px;font-size:12.5px',
+								'disabled': state.busy ? 'disabled' : null,
+								'click': function() {
+									state.busy = true; renderAll();
+									callTriggerRollback().then(function() {
+										state.busy = false;
+										state.info.rollback = { armed: false, remaining: 0 };
+										state.okMsg = t('msgRbTriggered');
+										renderAll();
+									}).catch(function() { state.busy = false; renderAll(); });
+								}
+							}, [t('btnRestoreNow')])
+						])
+					])
+				]));
+			}
+
 			if (role === 'off') {
 				var cp = info.client_pair || {};
 				var clientBanner = null;
@@ -1052,11 +1150,47 @@ return view.extend({
 				var stpLabel = info.stp
 					? (t('stpOn') + (info.live && info.live.is_stp_root ? t('stpRootHint', info.live.stp_priority || 4096) : ''))
 					: t('stpOff');
+				var mSync = info.sync || {};
+				var planBadge = (mSync.planned_in > 0) ? t('chanPlanBadge', mSync.planned_ch, mSync.planned_in) : '';
 				mainBody.push(E('div', { 'class': 'ms-rows', 'style': 'margin-bottom:12px' }, [
 					E('div', { 'class': 'ms-row' }, [E('span', { 'class': 'ms-row-k' }, [t('rowMeshId')]), E('span', { 'class': 'ms-row-v' }, [info.mesh_id || '—'])]),
-					E('div', { 'class': 'ms-row' }, [E('span', { 'class': 'ms-row-k' }, [t('rowBackhaul5')]), E('span', { 'class': 'ms-row-v' }, ['Ch ' + (info.channel || '149') + ' · ' + fmtHtLabel(info.htmode)])]),
+					E('div', { 'class': 'ms-row' }, [E('span', { 'class': 'ms-row-k' }, [t('rowBackhaul5')]), E('span', { 'class': 'ms-row-v' }, ['Ch ' + (info.channel || '149') + ' · ' + fmtHtLabel(info.htmode) + planBadge])]),
 					E('div', { 'class': 'ms-row' }, [E('span', { 'class': 'ms-row-k' }, [t('rowWifi')]), E('span', { 'class': 'ms-row-v' }, [(info.ssid5 || '—') + (info.ssid24 && info.ssid24 !== info.ssid5 ? (' / ' + info.ssid24) : '')])]),
+					E('div', { 'class': 'ms-row' }, [E('span', { 'class': 'ms-row-k' }, [t('rowAutoSync')]), E('span', { 'class': 'ms-row-v' }, [t('rowAutoSyncMaster')])]),
 					E('div', { 'class': 'ms-row' }, [E('span', { 'class': 'ms-row-k' }, [t('rowRoamStp')]), E('span', { 'class': 'ms-row-v' }, [t('roamEnabled') + stpLabel])])
+				]));
+
+				var chOpts = ['149', '153', '157', '161', '36', '40', '44', '48'];
+				mainBody.push(E('details', { 'class': 'ms-details', 'style': 'margin-bottom:10px' }, [
+					E('summary', {}, [t('chanSummary')]),
+					E('div', { 'class': 'ms-subcard', 'style': 'margin-top:10px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px' }, [
+						E('div', { 'style': 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, [
+							E('span', { 'class': 'ms-label' }, [t('chanLabel')]),
+							E('select', {
+								'class': 'ms-input',
+								'style': 'width:auto;min-width:135px;height:40px !important;padding:6px 12px',
+								'change': function(ev) { state.targetCh = ev.target.value; }
+							}, chOpts.map(function(c) {
+								var lbl = 'Ch ' + c + ((+c >= 149) ? t('chanHighPwr') : t('chanLowBand'));
+								return E('option', { 'value': c, 'selected': (String(state.targetCh) === c) ? 'selected' : null }, [lbl]);
+							}))
+						]),
+						E('button', {
+							'type': 'button',
+							'class': 'ms-btn-primary',
+							'style': 'padding:7px 14px;font-size:12.5px',
+							'disabled': (state.busy || mSync.planned_in > 0) ? 'disabled' : null,
+							'click': function() {
+								state.busy = true; state.okMsg = ''; state.errMsg = ''; renderAll();
+								callScheduleChannel(state.targetCh).then(function(res) {
+									state.busy = false;
+									if (!res || res.ok === false) state.errMsg = (res && res.error) ? res.error : t('msgChFailed');
+									else state.okMsg = t('msgChScheduled', res.target_ch);
+									return callStatus().then(function(s) { if (s) state.info = s; });
+								}).catch(function() { state.busy = false; }).then(function() { renderAll(); });
+							}
+						}, [mSync.planned_in > 0 ? t('btnChCountdown', mSync.planned_in) : t('btnScheduleCh')])
+					])
 				]));
 
 				mainBody.push(E('details', { 'class': 'ms-details', 'style': 'margin-bottom:14px' }, [
@@ -1088,12 +1222,18 @@ return view.extend({
 				var uplinkLabel = (ul.mode === 'wired')
 					? (t('bhWired') + (ul.port ? (' (' + ul.port + (ul.speed ? (' · ' + ul.speed + 'M') : '') + ')') : '') + t('bhWiredStandby'))
 					: (t('bhWireless') + ' (Ch ' + (info.channel || '149') + ' · ' + fmtHtLabel(info.htmode) + ')');
+				var nSync = info.sync || {};
+				var syncText = nSync.rescue_active
+					? t('syncRescueText')
+					: (nSync.ok ? t('syncOkText', nSync.rev || '—') : (nSync.offline_sec > 0 ? t('syncOfflineText', nSync.offline_sec) : t('syncWaitingText')));
 
 				mainBody.push(E('div', { 'class': 'ms-subcard', 'style': 'margin-bottom:14px' }, [
 					E('div', { 'style': 'font-size:13px;color:var(--mf-muted,#6e7781);line-height:1.6' }, [t('nodeDesc')])
 				]));
 				mainBody.push(E('div', { 'class': 'ms-rows', 'style': 'margin-bottom:14px' }, [
 					E('div', { 'class': 'ms-row' }, [E('span', { 'class': 'ms-row-k' }, [t('rowBackhaulMode')]), E('span', { 'class': 'ms-row-v' }, [uplinkLabel])]),
+					E('div', { 'class': 'ms-row' }, [E('span', { 'class': 'ms-row-k' }, [t('rowSyncStatus')]), E('span', { 'class': 'ms-row-v' }, [syncText])]),
+					E('div', { 'class': 'ms-row' }, [E('span', { 'class': 'ms-row-k' }, [t('rowGuard')]), E('span', { 'class': 'ms-row-v' }, [t('guardText')])]),
 					E('div', { 'class': 'ms-row' }, [E('span', { 'class': 'ms-row-k' }, [t('rowBelongMesh')]), E('span', { 'class': 'ms-row-v' }, [info.mesh_id || '—'])]),
 					E('div', { 'class': 'ms-row' }, [E('span', { 'class': 'ms-row-k' }, [t('rowSatWifi')]), E('span', { 'class': 'ms-row-v' }, [info.ssid5 || '—'])]),
 					E('div', { 'class': 'ms-row' }, [E('span', { 'class': 'ms-row-k' }, [t('rowMgmtUrl')]), E('span', { 'class': 'ms-row-v' }, ['http://' + (info.lan_ip || '—') + ' / http://' + (info.hostname || 'OpenWrt') + '.local'])])

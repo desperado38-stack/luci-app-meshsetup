@@ -1,0 +1,485 @@
+#!/usr/bin/ucode
+'use strict';
+import * as fs from 'fs';
+import { cursor } from 'uci';
+
+// Satellite background helper:
+//   1. Rollback watchdog (180s post-join / post-sync auto-restore if unreachable)
+//   2. Authenticated Master Wi-Fi config auto-sync (every 30s, zero reload if unchanged)
+//   3. 5G channel hunt after 180s offline + non-destructive rescue IP (192.168.1.1) after 600s offline
+
+const ROLLBACK_FILE = '/etc/meshsetup-rollback.json';
+const SYNC_STATUS_FILE = '/tmp/meshsetup-sync-status.json';
+const RESCUE_IP = '192.168.1.1';
+
+function run_cmd(cmd) {
+	let p = fs.popen(cmd, 'r');
+	if (!p) return '';
+	let out = p.read('all') ?? '';
+	p.close();
+	return out;
+}
+
+function log_msg(msg) {
+	system('logger -t meshsetup-daemon ' + sprintf('%J', '' + msg));
+}
+
+function random_hex(bytes) {
+	let hexch = '0123456789abcdef';
+	let f = fs.open('/dev/urandom', 'r');
+	let raw = f ? f.read(bytes) : null;
+	if (f) f.close();
+	let out = '';
+	for (let i = 0; i < bytes; i++) {
+		let b = (raw && i < length(raw)) ? ord(raw, i) : ((time() + i * 53) & 255);
+		out += substr(hexch, (b >> 4) & 15, 1) + substr(hexch, b & 15, 1);
+	}
+	return out;
+}
+
+function read_json_file(path) {
+	let raw = fs.readfile(path);
+	if (!raw || !length(trim(raw))) return null;
+	try { return json(raw); } catch (e) { return null; }
+}
+
+function write_json_file(path, obj, mode) {
+	let tmp = path + '.tmp.' + random_hex(4);
+	fs.writefile(tmp, sprintf('%J\n', obj));
+	if (mode != null) fs.chmod(tmp, mode);
+	fs.rename(tmp, path);
+}
+
+function sha256_hex(str) {
+	let tmp = '/tmp/.ms-dh-' + time() + '-' + random_hex(4);
+	fs.writefile(tmp, str);
+	fs.chmod(tmp, 0600);
+	let out = run_cmd('sha256sum ' + tmp + ' 2>/dev/null');
+	fs.unlink(tmp);
+	let m = match(out, /^([0-9a-f]{64})/);
+	return m ? m[1] : '';
+}
+
+function xor_decrypt_b64(enc_b64, key, nonce) {
+	let cipher = b64dec(enc_b64);
+	if (!cipher || !length(cipher)) return null;
+	let clen = length(cipher);
+	let keystream = [];
+	let blk = 0;
+	while (length(keystream) < clen) {
+		let h = sha256_hex(key + ':enc:' + nonce + ':' + blk);
+		for (let i = 0; i < 64 && length(keystream) < clen; i += 2)
+			push(keystream, hex(substr(h, i, 2)));
+		blk++;
+	}
+	let plain = '';
+	for (let i = 0; i < clen; i++)
+		plain += chr((ord(cipher, i) ^ keystream[i]) & 255);
+	return plain;
+}
+
+function get_lan_mac() {
+	for (let p in ['/sys/class/net/br-lan/address', '/sys/class/net/eth0/address']) {
+		let raw = fs.readfile(p);
+		if (raw) {
+			let mac = lc(trim(raw));
+			if (match(mac, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/))
+				return mac;
+		}
+	}
+	return '00:00:00:00:00:00';
+}
+
+function find_mesh_dev() {
+	let txt = run_cmd('iw dev 2>/dev/null');
+	let cur = '';
+	for (let line in split(txt, '\n')) {
+		let mi = match(line, /^\s*Interface\s+(\S+)/);
+		if (mi) { cur = mi[1]; continue; }
+		if (cur && index(line, 'type mesh point') >= 0) return cur;
+	}
+	return '';
+}
+
+function find_5g_ap_dev() {
+	let txt = run_cmd('iw dev 2>/dev/null');
+	let cur = '';
+	for (let line in split(txt, '\n')) {
+		let mi = match(line, /^\s*Interface\s+(\S+)/);
+		if (mi) { cur = mi[1]; continue; }
+		let mc = match(line, /^\s*channel\s+\d+\s+\((\d+)\s*MHz\)/);
+		if (mc && +mc[1] >= 5000 && cur && index(cur, 'mesh') < 0) return cur;
+	}
+	return 'phy1-ap0';
+}
+
+function get_master_ip(cfg) {
+	let rt = run_cmd('ip -4 route show default 2>/dev/null');
+	let m = match(rt, /via\s+(\d+\.\d+\.\d+\.\d+)/);
+	if (m) return m[1];
+	let gw = trim('' + (cfg.get('network', 'lan', 'gateway') ?? cfg.get('meshsetup', 'main', 'master_ip') ?? ''));
+	if (match(gw, /^\d+\.\d+\.\d+\.\d+$/)) return gw;
+	return '';
+}
+
+function check_mesh_connected(master_ip) {
+	let mdev = find_mesh_dev();
+	if (length(mdev)) {
+		let st = run_cmd('iw dev ' + mdev + ' station dump 2>/dev/null');
+		if (index(st, 'mesh plink:\tESTAB') >= 0 || index(st, 'mesh plink: ESTAB') >= 0)
+			return true;
+	}
+	if (length(master_ip)) {
+		if (system('ping -c 1 -W 2 ' + master_ip + ' >/dev/null 2>&1') == 0)
+			return true;
+	}
+	return false;
+}
+
+function set_rescue_ip(enable) {
+	let has = index(run_cmd('ip -4 addr show dev br-lan 2>/dev/null'), ' ' + RESCUE_IP + '/') >= 0;
+	if (enable && !has) {
+		system('ip addr add ' + RESCUE_IP + '/24 dev br-lan label br-lan:rescue 2>/dev/null || true');
+		log_msg('rescue management IP ' + RESCUE_IP + ' enabled on br-lan (master offline >10m)');
+	} else if (!enable && has) {
+		if (index(run_cmd('ip -4 addr show dev br-lan label br-lan:rescue 2>/dev/null'), RESCUE_IP) >= 0) {
+			system('ip addr del ' + RESCUE_IP + '/24 dev br-lan 2>/dev/null || true');
+			log_msg('master back online -> rescue management IP removed');
+		}
+	}
+}
+
+function execute_rollback(rb) {
+	let prev_dir = '' + (rb.prev_dir ?? '/etc/meshsetup-backup');
+	let mode = '' + (rb.mode ?? 'join');
+	log_msg('AUTO-ROLLBACK triggered (mode=' + mode + ', src=' + prev_dir + ')');
+	if (fs.access(prev_dir + '/wireless')) {
+		system('cp -f ' + prev_dir + '/* /etc/config/ 2>/dev/null || true');
+	}
+	fs.unlink(ROLLBACK_FILE);
+	if (mode == 'join') {
+		system('/etc/init.d/system reload >/dev/null 2>&1; /etc/init.d/network restart >/dev/null 2>&1; /etc/init.d/dnsmasq restart >/dev/null 2>&1; /etc/init.d/odhcpd restart >/dev/null 2>&1; /etc/init.d/firewall reload >/dev/null 2>&1; /sbin/wifi reload >/dev/null 2>&1');
+	} else {
+		system('/sbin/wifi reload >/dev/null 2>&1');
+	}
+}
+
+function http_post_json(url, obj) {
+	let body_file = '/tmp/.ms-req-' + time() + '-' + random_hex(4);
+	fs.writefile(body_file, sprintf('%J', obj));
+	fs.chmod(body_file, 0600);
+	let raw = run_cmd('uclient-fetch -q -T 6 -O - --post-file=' + body_file + ' ' + url + ' 2>/dev/null');
+	fs.unlink(body_file);
+	if (!raw || !length(trim(raw))) return null;
+	try { return json(raw); } catch (e) { return null; }
+}
+
+function apply_synced_config(cfg, snap, new_rev) {
+	let r5 = null, r24 = null;
+	cfg.foreach('wireless', 'wifi-device', (s) => {
+		let b = lc('' + (s.band ?? ''));
+		let ch = +(s.channel ?? 0);
+		if ((b == '5g' || ch >= 36) && !r5) r5 = s['.name'];
+		else if ((b == '2g' || (b != '5g' && b != '6g')) && !r24) r24 = s['.name'];
+	});
+	let if5 = null, if24 = null;
+	cfg.foreach('wireless', 'wifi-iface', (s) => {
+		if ((s.mode ?? 'ap') != 'ap' || s['.name'] == 'meshpair_ap') return;
+		if (s.device == r5 && !if5) if5 = s['.name'];
+		else if (s.device == r24 && !if24) if24 = s['.name'];
+	});
+
+	let target_ch = '' + (snap.ch ?? '149');
+	let target_ht = '' + (snap.ht ?? 'HE80');
+	if (target_ht == 'HE160') target_ht = 'HE80';
+	else if (target_ht == 'VHT160') target_ht = 'VHT80';
+	let target_cc = uc(trim('' + (snap.cc ?? '')));
+	let has_plan = (type(snap.plan) == 'object' && +(snap.plan.switch_at ?? 0) > time());
+	if (has_plan) {
+		if (length('' + (snap.plan.target_ch ?? '')))
+			target_ch = '' + snap.plan.target_ch;
+		if (length('' + (snap.plan.target_ht ?? '')))
+			target_ht = '' + snap.plan.target_ht;
+	}
+
+	// Build desired AP specs and diff against current UCI BEFORE committing or reloading!
+	let en = lc('' + (snap.en ?? 'sae-mixed'));
+	let wk = '' + (snap.wk ?? '');
+	let is_sae = (en == 'sae' || en == 'sae-mixed');
+	let s5 = '' + (snap.s5 ?? '');
+	let s2 = '' + (snap.s2 ?? '');
+	let desired_s2 = snap.mg ? s5 : (length(s2) ? s2 : (length(s5) ? (s5 + '-2.4G') : ''));
+
+	let ap_diff = (name, ssid, domain) => {
+		if (!name || !length(ssid)) return false;
+		if (('' + (cfg.get('wireless', name, 'ssid') ?? '')) != ssid) return true;
+		if (lc('' + (cfg.get('wireless', name, 'encryption') ?? '')) != en) return true;
+		let want_w = (en == 'sae-mixed') ? '1' : (en == 'sae' ? '2' : '');
+		if (('' + (cfg.get('wireless', name, 'ieee80211w') ?? '')) != want_w) return true;
+		if (en == 'none' || !length(wk)) {
+			if (length('' + (cfg.get('wireless', name, 'key') ?? ''))) return true;
+			if (('' + (cfg.get('wireless', name, 'ieee80211r') ?? '')) == '1') return true;
+		} else {
+			if (('' + (cfg.get('wireless', name, 'key') ?? '')) != wk) return true;
+			if (('' + (cfg.get('wireless', name, 'ieee80211r') ?? '')) != '1') return true;
+			if (('' + (cfg.get('wireless', name, 'ft_over_ds') ?? '')) != '0') return true;
+			if (('' + (cfg.get('wireless', name, 'mobility_domain') ?? '')) != domain) return true;
+			let want_local = is_sae ? '0' : '1';
+			if (('' + (cfg.get('wireless', name, 'ft_psk_generate_local') ?? '')) != want_local) return true;
+			if (is_sae && ('' + (cfg.get('wireless', name, 'reassociation_deadline') ?? '')) != '20000') return true;
+		}
+		if (('' + (cfg.get('wireless', name, 'ieee80211k') ?? '')) != '1') return true;
+		if (('' + (cfg.get('wireless', name, 'bss_transition') ?? '')) != '1') return true;
+		return false;
+	};
+
+	let changed = false;
+	if (r5) {
+		if (length(target_cc) && uc('' + (cfg.get('wireless', r5, 'country') ?? '')) != target_cc) changed = true;
+		if (match(target_ch, /^\d{1,3}$/) && ('' + (cfg.get('wireless', r5, 'channel') ?? '')) != target_ch) changed = true;
+		if (match(target_ht, /^(HT20|HT40|VHT20|VHT40|VHT80|HE20|HE40|HE80)$/) && ('' + (cfg.get('wireless', r5, 'htmode') ?? '')) != target_ht) changed = true;
+	}
+	if (r24 && length(target_cc) && uc('' + (cfg.get('wireless', r24, 'country') ?? '')) != target_cc)
+		changed = true;
+	if (ap_diff(if5, s5, '4f57')) changed = true;
+	if (ap_diff(if24, desired_s2, snap.mg ? '4f57' : '4f58')) changed = true;
+
+	// ZERO-BLIP: If wireless already matches Master exactly (e.g. first sync), only store sync_rev!
+	if (!changed) {
+		let cur_rev = '' + (cfg.get('meshsetup', 'main', 'sync_rev') ?? '');
+		if (cur_rev != new_rev) {
+			cfg.set('meshsetup', 'main', 'sync_rev', new_rev);
+			cfg.commit('meshsetup');
+		}
+		log_msg('sync check OK (rev=' + new_rev + ', already matches Master — no reload)');
+		return false;
+	}
+
+	// If Master published a scheduled channel plan, wait until switch_at (capped at 65s)
+	if (has_plan) {
+		let wait_s = +(snap.plan.switch_at) - time();
+		if (wait_s > 0 && wait_s <= 65) {
+			log_msg('scheduled channel switch to Ch ' + target_ch + ' in ' + wait_s + 's');
+			system('sleep ' + wait_s);
+		}
+	}
+
+	// Save quick pre-sync snapshot for 180s rollback safety
+	system('mkdir -p /tmp/meshsetup-prev && cp -f /etc/config/wireless /etc/config/meshsetup /tmp/meshsetup-prev/ 2>/dev/null || true');
+
+	if (r5) {
+		if (length(target_cc)) cfg.set('wireless', r5, 'country', target_cc);
+		if (match(target_ch, /^\d{1,3}$/)) cfg.set('wireless', r5, 'channel', target_ch);
+		if (match(target_ht, /^(HT20|HT40|VHT20|VHT40|VHT80|HE20|HE40|HE80)$/)) cfg.set('wireless', r5, 'htmode', target_ht);
+	}
+	if (r24 && length(target_cc))
+		cfg.set('wireless', r24, 'country', target_cc);
+
+	let sync_ap = (name, ssid, domain) => {
+		if (!name || !length(ssid)) return;
+		cfg.set('wireless', name, 'ssid', ssid);
+		cfg.set('wireless', name, 'encryption', en);
+		if (en == 'sae-mixed') cfg.set('wireless', name, 'ieee80211w', '1');
+		else if (en == 'sae') cfg.set('wireless', name, 'ieee80211w', '2');
+		else cfg.delete('wireless', name, 'ieee80211w');
+		if (en == 'none' || !length(wk)) {
+			cfg.delete('wireless', name, 'key');
+			cfg.delete('wireless', name, 'ieee80211r');
+		} else {
+			cfg.set('wireless', name, 'key', wk);
+			cfg.set('wireless', name, 'ieee80211r', '1');
+			cfg.set('wireless', name, 'ft_over_ds', '0');
+			cfg.set('wireless', name, 'mobility_domain', domain);
+			if (is_sae) {
+				cfg.set('wireless', name, 'ft_psk_generate_local', '0');
+				cfg.set('wireless', name, 'reassociation_deadline', '20000');
+			} else {
+				cfg.set('wireless', name, 'ft_psk_generate_local', '1');
+				cfg.delete('wireless', name, 'reassociation_deadline');
+			}
+		}
+		cfg.set('wireless', name, 'ieee80211k', '1');
+		cfg.set('wireless', name, 'bss_transition', '1');
+	};
+
+	sync_ap(if5, s5, '4f57');
+	sync_ap(if24, desired_s2, snap.mg ? '4f57' : '4f58');
+	cfg.commit('wireless');
+
+	cfg.set('meshsetup', 'main', 'channel', target_ch);
+	cfg.set('meshsetup', 'main', 'htmode', target_ht);
+	cfg.set('meshsetup', 'main', 'sync_rev', new_rev);
+	cfg.commit('meshsetup');
+
+	write_json_file(ROLLBACK_FILE, {
+		armed: true,
+		mode: 'sync',
+		deadline: time() + 180,
+		prev_dir: '/tmp/meshsetup-prev'
+	}, 0600);
+
+	log_msg('synced new master config (rev=' + new_rev + ', ssid5=' + s5 + ', ch=' + target_ch + ') -> reloading wifi');
+	system('/sbin/wifi reload >/dev/null 2>&1');
+	return true;
+}
+
+function hunt_master_channel(cfg, mesh_id) {
+	if (!length(mesh_id)) return false;
+	let ap5 = find_5g_ap_dev();
+	let scan = run_cmd('iw dev ' + ap5 + ' scan ap-force 2>/dev/null');
+	let cur_ch = 0;
+	let found_ch = 0;
+	for (let line in split(scan, '\n')) {
+		if (match(line, /^BSS\s/)) { cur_ch = 0; continue; }
+		let mf = match(line, /^\s*freq:\s*(\d+)/);
+		if (mf) {
+			let f = +mf[1];
+			if (f >= 5180 && f <= 5825) cur_ch = (f - 5000) / 5;
+			continue;
+		}
+		let mm = match(line, /^\s*MESH ID:\s*(.+)$/);
+		if (mm && trim(mm[1]) == mesh_id && cur_ch >= 36 && !(cur_ch >= 52 && cur_ch <= 144) && cur_ch != 165) {
+			found_ch = cur_ch;
+			break;
+		}
+	}
+	if (found_ch <= 0) return false;
+
+	let r5 = null;
+	cfg.foreach('wireless', 'wifi-device', (s) => {
+		if ((lc('' + (s.band ?? '')) == '5g' || +(s.channel ?? 0) >= 36) && !r5)
+			r5 = s['.name'];
+	});
+	if (!r5) return false;
+	let old_ch = +(cfg.get('wireless', r5, 'channel') ?? 0);
+	if (old_ch == found_ch) return false;
+
+	log_msg('channel hunt found mesh "' + mesh_id + '" on Ch ' + found_ch + ' (was Ch ' + old_ch + ') -> switching');
+	cfg.set('wireless', r5, 'channel', '' + found_ch);
+	cfg.commit('wireless');
+	cfg.set('meshsetup', 'main', 'channel', '' + found_ch);
+	cfg.commit('meshsetup');
+	system('/sbin/wifi reload ' + r5 + ' >/dev/null 2>&1');
+	return true;
+}
+
+let run_once = (ARGV[0] == 'sync-once');
+
+let offline_since = 0;
+let last_hunt = 0;
+let last_sync_try = 0;
+let ok_streak = 0;
+
+while (true) {
+	let cfg = cursor();
+	let role = lc('' + (cfg.get('meshsetup', 'main', 'role') ?? 'off'));
+
+	if (role != 'node') {
+		set_rescue_ip(false);
+		offline_since = 0;
+		if (run_once) break;
+		system('sleep 30');
+		continue;
+	}
+
+	let master_ip = get_master_ip(cfg);
+	let connected = check_mesh_connected(master_ip);
+	let now = time();
+
+	// 1. Short-term 180s rollback watchdog
+	let rb = read_json_file(ROLLBACK_FILE);
+	if (type(rb) == 'object' && rb.armed) {
+		if (connected) {
+			ok_streak++;
+			if (ok_streak >= 2) {
+				fs.unlink(ROLLBACK_FILE);
+				log_msg('connectivity verified -> auto-rollback disarmed');
+				ok_streak = 0;
+			}
+		} else {
+			ok_streak = 0;
+			if (now >= +(rb.deadline ?? 0)) {
+				execute_rollback(rb);
+				if (run_once) break;
+				system('sleep 15');
+				continue;
+			}
+		}
+	} else {
+		ok_streak = 0;
+	}
+
+	// 2. Long-term offline recovery: channel hunt (180s) & non-destructive rescue IP (600s)
+	let rescue_active = false;
+	if (connected) {
+		offline_since = 0;
+		set_rescue_ip(false);
+	} else {
+		if (offline_since == 0) offline_since = now;
+		let off_dur = now - offline_since;
+		if (off_dur >= 180 && (now - last_hunt) >= 120 && !(type(rb) == 'object' && rb.armed)) {
+			last_hunt = now;
+			let mid = '' + (cfg.get('meshsetup', 'main', 'mesh_id') ?? '');
+			hunt_master_channel(cfg, mid);
+		}
+		if (off_dur >= 600) {
+			set_rescue_ip(true);
+			rescue_active = true;
+		}
+	}
+
+	// 3. Authenticated config auto-sync (every 30s when connected)
+	if (connected && length(master_ip) && (run_once || (now - last_sync_try) >= 30)) {
+		last_sync_try = now;
+		let mkey = '' + (cfg.get('meshsetup', 'main', 'mesh_key') ?? '');
+		let cur_rev = '' + (cfg.get('meshsetup', 'main', 'sync_rev') ?? '');
+		if (length(mkey) >= 8) {
+			let url = 'http://' + master_ip + '/cgi-bin/mesh-sync';
+			let ch_res = http_post_json(url, { action: 'challenge' });
+			if (type(ch_res) == 'object' && ch_res.ok && length('' + (ch_res.nonce ?? ''))) {
+				let nonce = '' + ch_res.nonce;
+				let mac = get_lan_mac();
+				let sig = sha256_hex(mkey + ':' + nonce + ':' + mac + ':' + mkey);
+				let s_res = http_post_json(url, { action: 'sync', nonce: nonce, mac: mac, rev: cur_rev, sig: sig });
+				if (type(s_res) == 'object' && s_res.ok) {
+					if ('' + (cfg.get('meshsetup', 'main', 'master_ip') ?? '') != master_ip) {
+						cfg.set('meshsetup', 'main', 'master_ip', master_ip);
+						cfg.commit('meshsetup');
+					}
+					if (s_res.changed && length('' + (s_res.data ?? ''))) {
+						let dec = xor_decrypt_b64(s_res.data, mkey, nonce);
+						let snap = null;
+						try { snap = dec ? json(dec) : null; } catch (e) {}
+						if (type(snap) == 'object' && snap.v == 1) {
+							apply_synced_config(cfg, snap, '' + (s_res.rev ?? ''));
+						}
+					} else if (length('' + (s_res.rev ?? '')) && cur_rev != ('' + s_res.rev)) {
+						cfg.set('meshsetup', 'main', 'sync_rev', '' + s_res.rev);
+						cfg.commit('meshsetup');
+					}
+					write_json_file(SYNC_STATUS_FILE, {
+						ok: true,
+						last_sync: now,
+						rev: '' + (s_res.rev ?? cur_rev),
+						master_ip: master_ip,
+						offline_sec: 0,
+						rescue_active: rescue_active
+					}, 0644);
+				}
+			}
+		}
+	} else if (!connected) {
+		let prev_st = read_json_file(SYNC_STATUS_FILE) ?? {};
+		write_json_file(SYNC_STATUS_FILE, {
+			ok: false,
+			last_sync: +(prev_st.last_sync ?? 0),
+			rev: '' + (prev_st.rev ?? ''),
+			master_ip: master_ip,
+			offline_sec: offline_since > 0 ? (now - offline_since) : 0,
+			rescue_active: rescue_active
+		}, 0644);
+	}
+
+	if (run_once) break;
+	system((type(rb) == 'object' && rb.armed) ? 'sleep 10' : 'sleep 15');
+}

@@ -12,7 +12,10 @@ case "$1" in
 	"approve_pair": { "mac": "" },
 	"reject_pair": { "mac": "" },
 	"scan_masters": {},
-	"auto_join": { "mode": "pin", "ssid": "", "freq": 0, "pin": "", "ip_mode": "dhcp", "static_ip": "", "static_mask": "", "static_gw": "" }
+	"auto_join": { "mode": "pin", "ssid": "", "freq": 0, "pin": "", "ip_mode": "dhcp", "static_ip": "", "static_mask": "", "static_gw": "" },
+	"confirm_rollback": {},
+	"trigger_rollback": {},
+	"schedule_channel": { "channel": "" }
 }
 EOF
 		;;

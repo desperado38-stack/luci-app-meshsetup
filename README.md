@@ -22,11 +22,14 @@ Stock OpenWrt supports 802.11s natively, but setting up multi-node Mesh manually
 | Zero-Setup Satellite (WPS 2s Hold + Master Approve) | No | No | **Yes** |
 | Web Auto-Discovery + 6-Digit One-Time PIN | No | No | **Yes** |
 | Offline Portable Pairing Code (`MESH1-…`) | No | No | **Yes** |
+| Authenticated Master→Satellite Wi-Fi Auto-Sync | No | Partial | **Yes (Challenge Nonce + Encrypted)** |
+| Scheduled 5G Channel Switch & Channel Hunt | No | No | **Yes (45s coordinated switch)** |
+| Auto-Rollback (180s) & Rescue Mode (10m) | No | No | **Yes (Non-destructive `192.168.1.1`)** |
 | Zero 5G Drop While Pairing New Nodes | — | — | **Yes (isolated 2.4G onboarding)** |
 | Auto Non-DFS & 80 MHz Protection | Manual | Manual | **Automatic** |
 | Hybrid Wired-First + Wireless-Failover Backhaul | Manual | Partial | **Automatic (STP Root `4096`)** |
 | Live Multi-Hop (2-Hop+) Node & Backhaul Monitor | CLI only | Basic | **Live LuCI UI** |
-| Cross-Model WAN Port Bridging & Clean Restore | Manual | Manual | **Automatic** |
+| Cross-Model WAN Port Bridging & Clean Restore | Manual | Manual | **Automatic (persistent flash backup)** |
 | Built-in Bilingual UI (EN / 繁體中文) | — | Partial | **Yes (1-click toggle)** |
 
 ---
@@ -45,6 +48,18 @@ Stock OpenWrt supports 802.11s natively, but setting up multi-node Mesh manually
    - Satellite scans nearby pairing masters, enters the 6-digit PIN, and completes encrypted onboarding automatically.
 3. **Mode 3 — Offline Pairing Code (`MESH1-…`)**
    - Self-contained base64url code for offline/remote setup or **in-place re-syncing** when Master's Wi-Fi SSID/password/channel changes (no reset to `192.168.1.1` needed).
+
+### Authenticated Auto-Sync & Self-Healing Protection
+- **Master → Satellite Wi-Fi Auto-Sync (every 30s, zero extra deps)**:
+  - Satellite requests a one-time 24-hex challenge nonce from Master (`/cgi-bin/mesh-sync`, clock-skew immune, burned on use), signs with `sha256(mesh_key:nonce:mac:mesh_key)`, and receives an encrypted snapshot (`SHA-256` chained stream cipher). Unauthenticated requests return HTTP `403 Forbidden`.
+  - Compares every UCI wireless option before committing — **zero Wi-Fi reload** when settings already match.
+- **Coordinated 5G Channel Switch + Auto Channel Hunt**:
+  - Switch Master's non-DFS 5G channel safely via **Coordinated Global 5G Channel Switch** (notifies satellites first, then Master & satellites switch together 45s later).
+  - If a satellite ever misses a switch, it automatically scans 5G non-DFS channels after 180s offline to find and rejoin its Mesh ID.
+- **180s Auto-Rollback & 10-Min Non-Destructive Rescue Mode**:
+  - Stores pre-Mesh backups persistently in `/etc/meshsetup-backup/` (survives reboot!).
+  - Arms a 180s rollback guard after joining or syncing — with a live countdown banner (**Keep New Settings / Rollback Now**) in LuCI.
+  - If Master is simply powered off for >10 minutes, satellites **do not wipe settings**; they attach a temporary `192.168.1.1` rescue alias (`br-lan:rescue`) so you can still access LuCI over Ethernet, and auto-remove it the instant Master returns.
 
 ### Production-Grade Multi-Node & Hybrid Backhaul
 - **Wired-First + Wireless-Failover Hybrid Mesh**:

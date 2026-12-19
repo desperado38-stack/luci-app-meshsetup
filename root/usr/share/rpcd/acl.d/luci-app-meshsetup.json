@@ -1,6 +1,6 @@
 {
 	"luci-app-meshsetup": {
-		"description": "Grant access to One-Code & Auto-Discovery 802.11s Wireless Mesh setup",
+		"description": "Grant access to One-Code, Auto-Discovery & Auto-Sync 802.11s Wireless Mesh setup",
 		"read": {
 			"ubus": {
 				"meshsetup": [ "status", "scan_masters" ]
@@ -16,7 +16,10 @@
 					"stop_pair",
 					"approve_pair",
 					"reject_pair",
-					"auto_join"
+					"auto_join",
+					"confirm_rollback",
+					"trigger_rollback",
+					"schedule_channel"
 				]
 			}
 		}

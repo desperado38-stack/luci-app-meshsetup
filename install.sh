@@ -12,15 +12,20 @@ cp -f "$SCRIPT_DIR/htdocs/luci-static/resources/view/meshsetup/index.js" /www/lu
 
 chmod 0755 \
 	/etc/init.d/meshpair-cleanup \
+	/etc/init.d/meshsetup-daemon \
 	/etc/rc.button/wps \
 	/etc/rc.button/mesh \
 	/usr/libexec/meshpair-cgi \
 	/usr/libexec/meshpair-client \
 	/usr/libexec/meshpair-master \
 	/usr/libexec/meshpair-udhcpc \
-	/usr/libexec/rpcd/meshsetup
+	/usr/libexec/meshsetup-daemon \
+	/usr/libexec/rpcd/meshsetup \
+	/www/cgi-bin/mesh-sync
 
 /etc/init.d/meshpair-cleanup enable 2>/dev/null || true
+/etc/init.d/meshsetup-daemon enable 2>/dev/null || true
+/etc/init.d/meshsetup-daemon restart 2>/dev/null || true
 /etc/init.d/rpcd restart
 
 # Bust LuCI menu & resource cache (both opkg and apk systems)

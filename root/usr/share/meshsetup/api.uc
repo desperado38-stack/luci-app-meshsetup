@@ -7,6 +7,11 @@ const method = ARGV[0] ?? '';
 const PAIR_SESSION_FILE = '/tmp/meshpair-session.json';
 const PAIR_PENDING_FILE = '/tmp/meshpair-pending.json';
 const CLIENT_STATUS_FILE = '/tmp/meshpair-client-status.json';
+const BACKUP_DIR = '/etc/meshsetup-backup';
+const PREV_DIR = '/tmp/meshsetup-prev';
+const ROLLBACK_FILE = '/etc/meshsetup-rollback.json';
+const SYNC_STATUS_FILE = '/tmp/meshsetup-sync-status.json';
+const CHAN_PLAN_FILE = '/tmp/mesh-chan-plan.json';
 
 function read_stdin_json() {
 	try {
@@ -834,6 +839,42 @@ function handle_status() {
 	let br_dev = find_br_lan_device(cfg);
 	let stp_on = ('' + (br_dev?.stp ?? '0')) == '1';
 
+	let sync_info = { enabled: false };
+	if (role == 'master') {
+		let plan = read_json_file(CHAN_PLAN_FILE);
+		let plan_rem = (type(plan) == 'object' && +(plan.switch_at ?? 0) > time()) ? (+(plan.switch_at) - time()) : 0;
+		sync_info = {
+			enabled: true,
+			mode: 'master',
+			planned_ch: plan_rem > 0 ? ('' + (plan.target_ch ?? '')) : '',
+			planned_in: plan_rem
+		};
+	} else if (role == 'node') {
+		let ss = read_json_file(SYNC_STATUS_FILE);
+		if (type(ss) == 'object') {
+			sync_info = {
+				enabled: true,
+				mode: 'node',
+				ok: !!ss.ok,
+				last_sync: +(ss.last_sync ?? 0),
+				rev: '' + (ss.rev ?? ''),
+				master_ip: '' + (ss.master_ip ?? ''),
+				offline_sec: +(ss.offline_sec ?? 0),
+				rescue_active: !!ss.rescue_active
+			};
+		} else {
+			sync_info = { enabled: true, mode: 'node', ok: false, last_sync: 0, rev: '', master_ip: '', offline_sec: 0, rescue_active: false };
+		}
+	}
+
+	let rb_info = { armed: false, remaining: 0, mode: '' };
+	let rb_raw = read_json_file(ROLLBACK_FILE);
+	if (type(rb_raw) == 'object' && rb_raw.armed) {
+		let rem = +(rb_raw.deadline ?? 0) - time();
+		if (rem < 0) rem = 0;
+		rb_info = { armed: true, remaining: rem, mode: '' + (rb_raw.mode ?? 'join') };
+	}
+
 	out_json({
 		ok: true,
 		role: role,
@@ -847,6 +888,9 @@ function handle_status() {
 		static_mask: '' + (cfg.get('meshsetup', 'main', 'static_mask') ?? cfg.get('network', 'lan', 'netmask') ?? '255.255.255.0'),
 		static_gw: '' + (cfg.get('meshsetup', 'main', 'static_gw') ?? cfg.get('network', 'lan', 'gateway') ?? ''),
 		stp: stp_on,
+		has_backup: fs.access(BACKUP_DIR + '/wireless') ? true : false,
+		sync: sync_info,
+		rollback: rb_info,
 		mesh_id: '' + (cfg.get('meshsetup', 'main', 'mesh_id') ?? w.mesh_if?.mesh_id ?? ''),
 		channel: '' + (r5_info?.channel ?? '149'),
 		htmode: '' + (r5_info?.htmode ?? 'HE80'),
@@ -1182,7 +1226,13 @@ function handle_join_node() {
 		return;
 	}
 
-	system('mkdir -p /tmp/meshsetup-backup && cp -f /etc/config/wireless /etc/config/network /etc/config/dhcp /etc/config/firewall /etc/config/system /tmp/meshsetup-backup/ 2>/dev/null || true');
+	// Save persistent pre-Mesh backup in flash (survives reboot!) only on first join;
+	// use /tmp/meshsetup-prev for subsequent resyncs so the original standalone config is preserved.
+	if (prev_role != 'node' && !fs.access(BACKUP_DIR + '/wireless')) {
+		system('mkdir -p ' + BACKUP_DIR + ' && cp -f /etc/config/wireless /etc/config/network /etc/config/dhcp /etc/config/firewall /etc/config/system ' + BACKUP_DIR + '/ 2>/dev/null || true');
+	} else {
+		system('mkdir -p ' + PREV_DIR + ' && cp -f /etc/config/wireless /etc/config/network /etc/config/dhcp /etc/config/firewall /etc/config/system /etc/config/meshsetup ' + PREV_DIR + '/ 2>/dev/null || true');
+	}
 
 	// Optional: sync Master root password hash ONLY if this satellite currently has no password
 	let pw_synced = false;
@@ -1386,6 +1436,19 @@ function handle_join_node() {
 		}
 	}
 
+	if (fs.access('/etc/init.d/meshsetup-daemon')) {
+		push(cmds, '/etc/init.d/meshsetup-daemon enable >/dev/null 2>&1');
+		push(cmds, '/etc/init.d/meshsetup-daemon restart >/dev/null 2>&1');
+	}
+
+	// Arm 180s auto-rollback watchdog before switching network/wifi
+	write_json_file(ROLLBACK_FILE, {
+		armed: true,
+		mode: is_resync ? 'sync' : 'join',
+		deadline: time() + 180,
+		prev_dir: is_resync ? PREV_DIR : BACKUP_DIR
+	}, 0600);
+
 	let script = '#!/bin/sh\nsleep 2\nlogger -t meshsetup "joining mesh (node, resync=' + (is_resync ? '1' : '0') + ')"\n' + join('\n', cmds) + '\nlogger -t meshsetup "join reloads done"\nrm -f /tmp/mesh-reload.sh\n';
 	fs.writefile('/tmp/mesh-reload.sh', script);
 	system('/usr/bin/setsid /bin/sh /tmp/mesh-reload.sh </dev/null >/dev/null 2>&1 &');
@@ -1411,6 +1474,19 @@ function handle_leave() {
 
 	if (prev_role == 'master')
 		system('/usr/libexec/meshpair-master stop >/dev/null 2>&1 || true');
+
+	fs.unlink(ROLLBACK_FILE);
+	fs.unlink(SYNC_STATUS_FILE);
+	fs.unlink(CHAN_PLAN_FILE);
+
+	if (prev_role == 'node' && fs.access(BACKUP_DIR + '/wireless')) {
+		// Restore exact pre-Mesh configuration from persistent flash backup
+		let script = '#!/bin/sh\nsleep 2\nlogger -t meshsetup "leaving mesh -> restoring persistent backup"\ncp -f ' + BACKUP_DIR + '/* /etc/config/ 2>/dev/null || true\nrm -rf ' + BACKUP_DIR + '\nuci -q set meshsetup.main.role=off\nuci -q delete meshsetup.main.master_mac\nuci -q delete meshsetup.main.sync_rev\nuci -q commit meshsetup\nif [ -f /etc/config/quicksetup ]; then uci -q set quicksetup.main.op_mode=router; uci -q commit quicksetup; fi\n[ -x /etc/init.d/meshsetup-daemon ] && /etc/init.d/meshsetup-daemon restart >/dev/null 2>&1\n/etc/init.d/system reload >/dev/null 2>&1\n/etc/init.d/network restart >/dev/null 2>&1\n/etc/init.d/dnsmasq restart >/dev/null 2>&1\n/etc/init.d/odhcpd restart >/dev/null 2>&1\n/etc/init.d/firewall reload >/dev/null 2>&1\n/sbin/wifi reload >/dev/null 2>&1\nrm -f /tmp/mesh-reload.sh\n';
+		fs.writefile('/tmp/mesh-reload.sh', script);
+		system('/usr/bin/setsid /bin/sh /tmp/mesh-reload.sh </dev/null >/dev/null 2>&1 &');
+		out_json({ ok: true, prev_role: prev_role, restored_router: true, restored_backup: true });
+		return;
+	}
 
 	cfg.delete('wireless', 'mesh_5g');
 	cfg.commit('wireless');
@@ -1483,6 +1559,71 @@ function handle_leave() {
 	out_json({ ok: true, prev_role: prev_role, restored_router: (prev_role == 'node') });
 }
 
+function handle_confirm_rollback() {
+	fs.unlink(ROLLBACK_FILE);
+	out_json({ ok: true });
+}
+
+function handle_trigger_rollback() {
+	let rb = read_json_file(ROLLBACK_FILE);
+	let prev_dir = (type(rb) == 'object' && length('' + (rb.prev_dir ?? ''))) ? ('' + rb.prev_dir) : BACKUP_DIR;
+	let mode = (type(rb) == 'object' && length('' + (rb.mode ?? ''))) ? ('' + rb.mode) : 'join';
+	if (!fs.access(prev_dir + '/wireless')) {
+		out_json({ ok: false, error: '找不到可還原的舊設定備份' });
+		return;
+	}
+	fs.unlink(ROLLBACK_FILE);
+	let reload_cmd = (mode == 'join')
+		? '/etc/init.d/system reload >/dev/null 2>&1\n/etc/init.d/network restart >/dev/null 2>&1\n/etc/init.d/dnsmasq restart >/dev/null 2>&1\n/etc/init.d/odhcpd restart >/dev/null 2>&1\n/etc/init.d/firewall reload >/dev/null 2>&1\n/sbin/wifi reload >/dev/null 2>&1'
+		: '/sbin/wifi reload >/dev/null 2>&1';
+	let script = '#!/bin/sh\nsleep 2\nlogger -t meshsetup "manual rollback triggered (mode=' + mode + ')"\ncp -f ' + prev_dir + '/* /etc/config/ 2>/dev/null || true\n' + reload_cmd + '\nrm -f /tmp/mesh-reload.sh\n';
+	fs.writefile('/tmp/mesh-reload.sh', script);
+	system('/usr/bin/setsid /bin/sh /tmp/mesh-reload.sh </dev/null >/dev/null 2>&1 &');
+	out_json({ ok: true, mode: mode });
+}
+
+function handle_schedule_channel() {
+	let args = read_stdin_json();
+	let cfg = cursor();
+	let role = lc('' + (cfg.get('meshsetup', 'main', 'role') ?? 'off'));
+	if (role != 'master') {
+		out_json({ ok: false, error: '僅 Mesh 主機可發起全網頻道切換' });
+		return;
+	}
+	let ch = trim('' + (args.channel ?? ''));
+	let allowed = [ '36', '40', '44', '48', '149', '153', '157', '161' ];
+	let valid = false;
+	for (let a in allowed) {
+		if (ch == a) { valid = true; break; }
+	}
+	if (!valid) {
+		out_json({ ok: false, error: '請選擇有效的非 DFS 5G 頻道（36–48 或 149–161）' });
+		return;
+	}
+	let w = discover_wireless(cfg);
+	if (!w.r5) {
+		out_json({ ok: false, error: '找不到 5G 無線介面' });
+		return;
+	}
+	let ht = '' + (w.radios[w.r5]?.htmode ?? 'HE80');
+	if (ht == 'HE160') ht = 'HE80';
+	else if (ht == 'VHT160') ht = 'VHT80';
+
+	let delay = 45;
+	let switch_at = time() + delay;
+	write_json_file(CHAN_PLAN_FILE, {
+		target_ch: ch,
+		target_ht: ht,
+		switch_at: switch_at
+	}, 0600);
+
+	let script = '#!/bin/sh\nlogger -t meshsetup "scheduled global 5G channel switch -> Ch ' + ch + ' in ' + delay + 's"\nsleep ' + delay + '\nuci -q set wireless.' + w.r5 + '.channel=' + ch + '\nuci -q set wireless.' + w.r5 + '.htmode=' + ht + '\nuci -q commit wireless\nuci -q set meshsetup.main.channel=' + ch + '\nuci -q set meshsetup.main.htmode=' + ht + '\nuci -q commit meshsetup\nrm -f ' + CHAN_PLAN_FILE + '\n/sbin/wifi reload ' + w.r5 + ' >/dev/null 2>&1\nrm -f /tmp/mesh-chan-switch.sh\n';
+	fs.writefile('/tmp/mesh-chan-switch.sh', script);
+	system('/usr/bin/setsid /bin/sh /tmp/mesh-chan-switch.sh </dev/null >/dev/null 2>&1 &');
+
+	out_json({ ok: true, target_ch: ch, target_ht: ht, switch_in: delay });
+}
+
 if (method == 'status')
 	handle_status();
 else if (method == 'enable_master')
@@ -1503,5 +1644,11 @@ else if (method == 'scan_masters')
 	handle_scan_masters();
 else if (method == 'auto_join')
 	handle_auto_join();
+else if (method == 'confirm_rollback')
+	handle_confirm_rollback();
+else if (method == 'trigger_rollback')
+	handle_trigger_rollback();
+else if (method == 'schedule_channel')
+	handle_schedule_channel();
 else
 	out_json({ ok: false, error: 'unknown method' });
