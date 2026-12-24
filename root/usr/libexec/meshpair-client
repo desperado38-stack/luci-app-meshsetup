@@ -315,7 +315,17 @@ PAIRING_CODE="$(echo "$PARSED" | sed -n '2p')"
 ROOT_HASH="$(echo "$PARSED" | sed -n '3p')"
 
 write_status "applying" "主機驗證成功！正在套用 802.11s 無線 Mesh 副機設定…"
-logger -t meshpair "approved! applying join_node"
+logger -t meshpair "approved! releasing mpsta0 before join_node"
+
+# Release ephemeral 2.4G STA vif BEFORE join_node reloads wireless,
+# otherwise radio0 (2.4G AP) may fail to start due to vif conflict on phy0.
+if [ -f "$WPA_PID" ]; then
+	kill "$(cat "$WPA_PID" 2>/dev/null)" 2>/dev/null || true
+	rm -f "$WPA_PID"
+fi
+rm -f "$WPA_CONF"
+iw dev mpsta0 del 2>/dev/null || true
+sleep 1
 
 JOIN_PAYLOAD="$(ucode -e '
 print(sprintf("%J", {
